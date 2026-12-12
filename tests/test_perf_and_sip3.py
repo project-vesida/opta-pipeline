@@ -16,7 +16,7 @@ from opta_pipeline.astrometry import (
     pixels_to_radec,
     radec_to_pixels,
 )
-from opta_pipeline.calibrate import estimate_background
+from opta_pipeline.calibrate import calibrate_frame, estimate_background
 from opta_pipeline.detect import detect_sources
 from opta_pipeline.likelihood import (
     _correlate_psf,
@@ -177,3 +177,36 @@ def test_fit_wcs_sip_2d_cubic_recovery_and_roundtrip() -> None:
     )
     assert lin_fit.sip_a == ()
     assert lin_fit.sip_b == ()
+
+
+@pytest.mark.parametrize("shape", [(1080, 1920), (2160, 3840)])
+def test_estimate_background_4k_diagonal_gradient_exact(shape: tuple[int, int]) -> None:
+    h, w = shape
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    xx = np.arange(w, dtype=np.float32)[None, :]
+    grad = np.float32(0.5) * yy + np.float32(0.3) * xx
+    bg, rms = estimate_background(grad, box_size=64, filter_size=3)
+    assert bg.dtype == np.float32
+    assert float(np.max(np.abs(grad - bg))) < 1e-3
+    assert rms < 1e-3
+
+
+def test_estimate_background_4k_noisy_with_stars_and_calibrate_frame() -> None:
+    h, w = 2160, 3840
+    rng = np.random.default_rng(2026)
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    xx = np.arange(w, dtype=np.float32)[None, :]
+    true_bg = np.float32(1000.0) + np.float32(0.05) * yy + np.float32(0.03) * xx
+    frame = true_bg + rng.normal(0.0, 12.0, (h, w)).astype(np.float32)
+    ys = rng.integers(10, h - 10, size=200)
+    xs = rng.integers(10, w - 10, size=200)
+    for sy, sx in zip(ys, xs, strict=True):
+        frame[sy - 3 : sy + 4, sx - 3 : sx + 4] += 5000.0
+
+    bg, rms = estimate_background(frame, box_size=64, filter_size=3)
+    assert rms == pytest.approx(12.0, rel=0.05)
+    assert float(np.max(np.abs(bg - true_bg))) < 5.0
+
+    cal = calibrate_frame(frame, background_box_size=64, background_filter_size=3)
+    np.testing.assert_allclose(cal.data, frame - cal.background, atol=1e-4, rtol=1e-6)
+    assert cal.background_rms == pytest.approx(rms, rel=1e-5)

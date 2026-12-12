@@ -131,7 +131,11 @@ def test_fit_wcs_sip_2d_cubic_recovery_and_roundtrip() -> None:
             )
 
     fitted = fit_wcs_sip(
-        matches, (h, w), max_residual_arcsec=10.0, accuracy_budget_arcsec=10.0
+        matches,
+        (h, w),
+        max_residual_arcsec=10.0,
+        accuracy_budget_arcsec=10.0,
+        allow_2d_cubic=True,
     )
     assert len(fitted.sip_a) == 7
     assert len(fitted.sip_b) == 7
@@ -168,6 +172,8 @@ def test_fit_wcs_sip_2d_cubic_recovery_and_roundtrip() -> None:
                     dec_deg=dec,
                 )
             )
-    lin_fit = fit_wcs_sip(lin_matches, (h, w), max_residual_arcsec=10.0)
+    lin_fit = fit_wcs_sip(
+        lin_matches, (h, w), max_residual_arcsec=10.0, allow_2d_cubic=True
+    )
     assert lin_fit.sip_a == ()
     assert lin_fit.sip_b == ()

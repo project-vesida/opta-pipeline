@@ -574,6 +574,8 @@ def fit_wcs_sip(
     frame_shape: tuple[int, int],
     max_residual_arcsec: float = 4.0,
     accuracy_budget_arcsec: float = 10.0,
+    *,
+    allow_2d_cubic: bool = False,
 ) -> WCSSolution:
     """Fit a **distortion-aware** WCS: linear TAN + a radial SIP term.
 
@@ -733,7 +735,7 @@ def fit_wcs_sip(
     if linear_cmp.rms_arcsec > _LINEAR_PERFECT_RMS_ARCSEC and sse_sip > 0.0:
         f_stat = ((sse_lin - sse_sip) / 2.0) / (sse_sip / dof)
         accept_sip = f_stat > f_distribution.ppf(1.0 - _SIP_FTEST_P, 2, dof)
-    if not accept_sip and len(current) < _SIP_POLY_MIN_STARS:
+    if not accept_sip and not (allow_2d_cubic and len(current) >= _SIP_POLY_MIN_STARS):
         return _check_accuracy(seed, matches, frame_shape, accuracy_budget_arcsec)
 
     # --- Optional 3rd-order 2-D SIP upgrade when ≥ _SIP_POLY_MIN_STARS ---
@@ -781,7 +783,8 @@ def fit_wcs_sip(
     p_poly = np.empty(20, dtype=np.float64)
     per_poly = np.empty(len(current), dtype=np.float64)
     if (
-        len(current) >= _SIP_POLY_MIN_STARS
+        allow_2d_cubic
+        and len(current) >= _SIP_POLY_MIN_STARS
         and linear_cmp.rms_arcsec > _LINEAR_PERFECT_RMS_ARCSEC
     ):
 

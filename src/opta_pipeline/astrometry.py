@@ -163,6 +163,8 @@ class WCSSolution:
     sip_cy: float = 0.0
     sip_rhalf: float = 1.0
     accuracy_flag: bool = False
+    sip_a: tuple[float, ...] = ()
+    sip_b: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -232,6 +234,10 @@ _LINEAR_PERFECT_RMS_ARCSEC = 1e-6
 # least this many stars in it.
 _EDGE_ANNULUS_RN = 0.7
 _MIN_ANNULUS_STARS = 8
+
+# Minimum matched stars before trying the 20-parameter 2-D cubic SIP model
+# (leaves 2·n − 20 ≥ 28 residual degrees of freedom).
+_SIP_POLY_MIN_STARS = 24
 
 
 def _radec_to_tangent(
@@ -568,6 +574,8 @@ def fit_wcs_sip(
     frame_shape: tuple[int, int],
     max_residual_arcsec: float = 4.0,
     accuracy_budget_arcsec: float = 10.0,
+    *,
+    allow_2d_cubic: bool = False,
 ) -> WCSSolution:
     """Fit a **distortion-aware** WCS: linear TAN + a radial SIP term.
 
@@ -727,6 +735,140 @@ def fit_wcs_sip(
     if linear_cmp.rms_arcsec > _LINEAR_PERFECT_RMS_ARCSEC and sse_sip > 0.0:
         f_stat = ((sse_lin - sse_sip) / 2.0) / (sse_sip / dof)
         accept_sip = f_stat > f_distribution.ppf(1.0 - _SIP_FTEST_P, 2, dof)
+    if not accept_sip and not (allow_2d_cubic and len(current) >= _SIP_POLY_MIN_STARS):
+        return _check_accuracy(seed, matches, frame_shape, accuracy_budget_arcsec)
+
+    # --- Optional 3rd-order 2-D SIP upgrade when ≥ _SIP_POLY_MIN_STARS ---
+    # Captures off-axis decentering, sensor tilt, and asymmetric field coma on
+    # wide fast primes where 2-parameter centred radial SIP hits a ~15–20" floor.
+    # Always gated by a nested-model F-test (p = _SIP_FTEST_P) against the
+    # winning simpler model (radial SIP or linear TAN).
+    def _solve_poly(
+        match_list: list[StarMatch], p_init: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        x = np.array([m.x_px for m in match_list])
+        y = np.array([m.y_px for m in match_list])
+        ra = np.array([m.ra_deg for m in match_list])
+        dec = np.array([m.dec_deg for m in match_list])
+        dxc = x - crpix1
+        dyc = y - crpix2
+        u = dxc / r_half
+        v = dyc / r_half
+        u2, uv, v2 = u * u, u * v, v * v
+        mon = (u2, uv, v2, u2 * u, u2 * v, u * v2, v2 * v)
+
+        def residuals_poly(q: np.ndarray) -> np.ndarray:
+            cv1, cv2, c11, c12, c21, c22 = q[:6]
+            a = q[6:13]
+            b = q[13:20]
+            dx = dxc + r_half * sum(
+                ak * mk for ak, mk in zip(a, mon, strict=True)
+            )
+            dy = dyc + r_half * sum(
+                bk * mk for bk, mk in zip(b, mon, strict=True)
+            )
+            xi_cat, eta_cat = _radec_to_tangent(ra, dec, cv1, cv2)
+            d_xi = (xi_cat - (c11 * dx + c12 * dy)) * 3600.0
+            d_eta = (eta_cat - (c21 * dx + c22 * dy)) * 3600.0
+            return np.concatenate([d_xi, d_eta])
+
+        sol = least_squares(
+            residuals_poly, p_init, method="lm", x_scale="jac", max_nfev=400
+        )
+        res = sol.fun
+        n_m = len(match_list)
+        return sol.x, np.hypot(res[:n_m], res[n_m:])
+
+    accept_poly = False
+    p_poly = np.empty(20, dtype=np.float64)
+    per_poly = np.empty(len(current), dtype=np.float64)
+    if (
+        allow_2d_cubic
+        and len(current) >= _SIP_POLY_MIN_STARS
+        and linear_cmp.rms_arcsec > _LINEAR_PERFECT_RMS_ARCSEC
+    ):
+
+        if accept_sip:
+            a1_s = float(p[6])
+            base_params = p[:6]
+            sse_base = sse_sip
+            df1 = 12
+        else:
+            a1_s = 0.0
+            base_params = np.array(
+                [
+                    linear_cmp.crval1,
+                    linear_cmp.crval2,
+                    linear_cmp.cd1_1,
+                    linear_cmp.cd1_2,
+                    linear_cmp.cd2_1,
+                    linear_cmp.cd2_2,
+                ]
+            )
+            sse_base = sse_lin
+            df1 = 14
+
+        p_poly0 = np.array(
+            [
+                float(base_params[0]),
+                float(base_params[1]),
+                float(base_params[2]),
+                float(base_params[3]),
+                float(base_params[4]),
+                float(base_params[5]),
+                0.0, 0.0, 0.0, a1_s, 0.0, a1_s, 0.0,
+                0.0, 0.0, 0.0, 0.0, a1_s, 0.0, a1_s,
+            ],
+            dtype=np.float64,
+        )
+        p_poly, per_poly = _solve_poly(current, p_poly0)
+        sse_poly = float(np.sum(per_poly**2))
+        df2 = 2 * n - 20
+        if df2 > 0 and sse_base > sse_poly:
+            if sse_poly <= 1e-18:
+                accept_poly = sse_base > n * (_LINEAR_PERFECT_RMS_ARCSEC**2)
+            else:
+                f_poly = ((sse_base - sse_poly) / df1) / (sse_poly / df2)
+                accept_poly = bool(
+                    f_poly > f_distribution.ppf(1.0 - _SIP_FTEST_P, df1, df2)
+                )
+
+    if accept_poly:
+        keep = [
+            m
+            for m, r in zip(current, per_poly, strict=True)
+            if r <= max_residual_arcsec
+        ]
+        if (
+            _SIP_POLY_MIN_STARS <= len(keep) < len(current)
+            and 2 * len(keep) >= len(current)
+        ):
+            p_poly, per_poly = _solve_poly(keep, p_poly)
+            current = keep
+        rms = float(np.sqrt(np.mean(per_poly**2)))
+        return _check_accuracy(
+            WCSSolution(
+                crpix1=crpix1,
+                crpix2=crpix2,
+                crval1=float(p_poly[0]),
+                crval2=float(p_poly[1]),
+                cd1_1=float(p_poly[2]),
+                cd1_2=float(p_poly[3]),
+                cd2_1=float(p_poly[4]),
+                cd2_2=float(p_poly[5]),
+                rms_arcsec=rms,
+                n_stars=len(current),
+                sip_cx=crpix1,
+                sip_cy=crpix2,
+                sip_rhalf=r_half,
+                sip_a=tuple(float(v) for v in p_poly[6:13]),
+                sip_b=tuple(float(v) for v in p_poly[13:20]),
+            ),
+            matches,
+            frame_shape,
+            accuracy_budget_arcsec,
+        )
+
     if not accept_sip:
         return _check_accuracy(seed, matches, frame_shape, accuracy_budget_arcsec)
 
@@ -771,9 +913,17 @@ def fit_wcs_sip(
 def _undistort(wcs: WCSSolution, x: float, y: float) -> tuple[float, float]:
     """Map a measured (distorted) pixel to its ideal gnomonic pixel.
 
-    Applies the radial SIP undistortion polynomial; identity when the WCS
-    carries no distortion (``sip_a1 == sip_a2 == 0``).
+    Applies the 2-D cubic SIP or radial SIP undistortion polynomial; identity
+    when the WCS carries no distortion.
     """
+    if len(wcs.sip_a) == 7 and len(wcs.sip_b) == 7:
+        u = (x - wcs.sip_cx) / wcs.sip_rhalf
+        v = (y - wcs.sip_cy) / wcs.sip_rhalf
+        u2, uv, v2 = u * u, u * v, v * v
+        mon = (u2, uv, v2, u2 * u, u2 * v, u * v2, v2 * v)
+        dx_s = sum(a * m for a, m in zip(wcs.sip_a, mon, strict=True))
+        dy_s = sum(b * m for b, m in zip(wcs.sip_b, mon, strict=True))
+        return x + wcs.sip_rhalf * dx_s, y + wcs.sip_rhalf * dy_s
     if wcs.sip_a1 == 0.0 and wcs.sip_a2 == 0.0:
         return x, y
     dx = x - wcs.sip_cx
@@ -788,8 +938,54 @@ def _redistort(
 ) -> tuple[float, float]:
     """Map an ideal gnomonic pixel back to its measured (distorted) position.
 
-    Fixed-point inverse of :func:`_undistort`; identity when undistorted.
+    Newton-Raphson / fixed-point inverse of :func:`_undistort`; identity when
+    undistorted.
     """
+    if len(wcs.sip_a) == 7 and len(wcs.sip_b) == 7:
+        a0, a1, a2, a3, a4, a5, a6 = wcs.sip_a
+        b0, b1, b2, b3, b4, b5, b6 = wcs.sip_b
+        rh = wcs.sip_rhalf
+        u_t = (xu - wcs.sip_cx) / rh
+        v_t = (yu - wcs.sip_cy) / rh
+        u, v = u_t, v_t
+        for _ in range(n_iter):
+            u2, uv, v2 = u * u, u * v, v * v
+            fx = (
+                u
+                + a0 * u2
+                + a1 * uv
+                + a2 * v2
+                + a3 * u2 * u
+                + a4 * u2 * v
+                + a5 * u * v2
+                + a6 * v2 * v
+            )
+            fy = (
+                v
+                + b0 * u2
+                + b1 * uv
+                + b2 * v2
+                + b3 * u2 * u
+                + b4 * u2 * v
+                + b5 * u * v2
+                + b6 * v2 * v
+            )
+            eu = fx - u_t
+            ev = fy - v_t
+            j11 = 1.0 + 2.0 * a0 * u + a1 * v + 3.0 * a3 * u2 + 2.0 * a4 * uv + a5 * v2
+            j12 = a1 * u + 2.0 * a2 * v + a4 * u2 + 2.0 * a5 * uv + 3.0 * a6 * v2
+            j21 = 2.0 * b0 * u + b1 * v + 3.0 * b3 * u2 + 2.0 * b4 * uv + b5 * v2
+            j22 = 1.0 + b1 * u + 2.0 * b2 * v + b4 * u2 + 2.0 * b5 * uv + 3.0 * b6 * v2
+            det = j11 * j22 - j12 * j21
+            if abs(det) < 1e-12:
+                break
+            du = (j22 * eu - j12 * ev) / det
+            dv = (j11 * ev - j21 * eu) / det
+            u -= du
+            v -= dv
+            if math.hypot(du, dv) * rh < 1e-10:
+                break
+        return wcs.sip_cx + rh * u, wcs.sip_cy + rh * v
     if wcs.sip_a1 == 0.0 and wcs.sip_a2 == 0.0:
         return xu, yu
     dxu = xu - wcs.sip_cx

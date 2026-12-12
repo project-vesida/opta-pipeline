@@ -478,6 +478,7 @@ def _fit_wcs_for(
             matches,
             frame_shape=shape,
             max_residual_arcsec=config.astrometry.max_residual_arcsec,
+            allow_2d_cubic=config.astrometry.sip_2d_cubic,
         )
     return _check_accuracy(
         fit_wcs(

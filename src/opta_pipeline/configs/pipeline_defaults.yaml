@@ -70,6 +70,7 @@ astrometry:
   max_residual_arcsec: derived
   rolling_shutter_correction: true  # T-03: correct centroid bias for rolling shutter
   sip_distortion: true         # T-11: fit a radial SIP term (wide-prime barrel); falls back to linear when absent
+  sip_2d_cubic: false          # opt-in 3rd-order 2-D SIP (decentred/tilted wide primes when n >= 24)
   skip_flagged_frames: false   # OpTA.NOD.ACC accuracy_flag policy: false = annotate-only (tracklets carry wcs_accuracy_flagged); true = exclude flagged frames from astrometry. Keep false for first light (collect, don't drop).
 
 # ── Rolling shutter correction (T-03) ────────────────────────────────────────

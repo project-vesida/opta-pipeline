@@ -126,10 +126,11 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.ndimage import correlate as ndimage_correlate
+from scipy.ndimage import correlate1d
 from scipy.special import erf
 
 from opta_pipeline.stack import symmetric_velocity_axis
@@ -496,6 +497,34 @@ def _config_exposure_s(cfg) -> float:
     return float(getattr(cfg, "exposure_time_s", 0.0))
 
 
+def _work_dtype(frames: Sequence[np.ndarray]) -> np.dtype[Any]:
+    """Use float32 for large/non-float64 frames; preserve float64 on small inputs."""
+    if not frames:
+        return np.dtype(np.float32)
+    first = np.asarray(frames[0])
+    if first.size >= 262_144 or all(
+        np.asarray(f).dtype != np.float64 for f in frames
+    ):
+        return np.dtype(np.float32)
+    return np.dtype(np.float64)
+
+
+def _correlate_psf(arr: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Correlate *arr* with *kernel*, using separable 1-D passes for rank-1 kernels."""
+    u, s, vt = np.linalg.svd(kernel, full_matrices=False)
+    if s.size > 0 and s[0] > 0.0 and (s.size == 1 or s[1] / s[0] < 1e-6):
+        scale = math.sqrt(float(s[0]))
+        ky = (u[:, 0] * scale).astype(arr.dtype, copy=False)
+        kx = (vt[0, :] * scale).astype(arr.dtype, copy=False)
+        if float(np.sum(np.outer(ky, kx) * kernel)) < 0.0:
+            ky = -ky
+        tmp = correlate1d(arr, ky, axis=0, mode="constant", cval=0.0)
+        return correlate1d(tmp, kx, axis=1, mode="constant", cval=0.0)
+    return ndimage_correlate(
+        arr, kernel.astype(arr.dtype, copy=False), mode="constant", cval=0.0
+    )
+
+
 def temporal_median_subtract(
     frames: list[np.ndarray],
 ) -> tuple[list[np.ndarray], np.ndarray]:
@@ -520,8 +549,9 @@ def temporal_median_subtract(
     """
     if not frames:
         raise ValueError("frames must not be empty")
-    cube = np.stack([np.asarray(f, dtype=np.float64) for f in frames])
-    median_image = np.median(cube, axis=0)
+    dtype = _work_dtype(frames)
+    cube = np.stack([np.asarray(f, dtype=dtype) for f in frames])
+    median_image = np.median(cube, axis=0).astype(dtype, copy=False)
     return [f - median_image for f in cube], median_image
 
 
@@ -563,24 +593,23 @@ def make_psi_phi(
     if any(s <= 0.0 for s in sigmas):
         raise ValueError("noise_rms entries must be > 0")
 
+    dtype = _work_dtype(frames)
+    zero_val = dtype.type(0.0)
+    one_val = dtype.type(1.0)
     kernel_sq = psf_kernel * psf_kernel
     psi_list: list[np.ndarray] = []
     phi_list: list[np.ndarray] = []
     for k, frame in enumerate(frames):
-        data = np.asarray(frame, dtype=np.float64)
+        data = np.asarray(frame, dtype=dtype)
         valid = np.ones_like(data)
         if masks is not None and masks[k] is not None:
-            valid = np.where(masks[k], 0.0, 1.0)
+            valid = np.where(masks[k], zero_val, one_val)
             data = data * valid
-        inv_var = 1.0 / (sigmas[k] * sigmas[k])
+        inv_var = dtype.type(1.0 / (sigmas[k] * sigmas[k]))
         # mode="constant", cval=0 ⇒ out-of-frame pixels carry zero weight:
         # the φ image alone encodes per-pixel effective coverage.
-        psi_list.append(
-            ndimage_correlate(data * inv_var, psf_kernel, mode="constant", cval=0.0)
-        )
-        phi_list.append(
-            ndimage_correlate(valid * inv_var, kernel_sq, mode="constant", cval=0.0)
-        )
+        psi_list.append(_correlate_psf(data * inv_var, psf_kernel))
+        phi_list.append(_correlate_psf(valid * inv_var, kernel_sq))
     return psi_list, phi_list
 
 
@@ -795,8 +824,9 @@ class PsiPhiStacker:
                 v_search_max, t_span, self.psf_sigma_px
             )
 
+        dtype = _work_dtype(frames)
         median_image: np.ndarray | None = None
-        work_frames = [np.asarray(f, dtype=np.float64) for f in frames]
+        work_frames = [np.asarray(f, dtype=dtype) for f in frames]
         if subtract_temporal_median:
             work_frames, median_image = temporal_median_subtract(work_frames)
 
@@ -820,8 +850,8 @@ class PsiPhiStacker:
         )
         best: tuple[float, float, float, np.ndarray, np.ndarray] | None = None
         for i, j, vx, vy in hypotheses:
-            psi_sum = np.zeros(shape, dtype=np.float64)
-            phi_sum = np.zeros(shape, dtype=np.float64)
+            psi_sum = np.zeros(shape, dtype=dtype)
+            phi_sum = np.zeros(shape, dtype=dtype)
             for k in range(n):
                 dx = int(round(vx * times[k]))
                 dy = int(round(vy * times[k]))
@@ -849,8 +879,8 @@ class PsiPhiStacker:
                     self.psf_sigma_px, trail, math.atan2(best_vy, best_vx)
                 )
                 psi_s, phi_s = make_psi_phi(work_frames, noise_rms, kernel_s, masks)
-                psi_sum = np.zeros(shape, dtype=np.float64)
-                phi_sum = np.zeros(shape, dtype=np.float64)
+                psi_sum = np.zeros(shape, dtype=dtype)
+                phi_sum = np.zeros(shape, dtype=dtype)
                 for k in range(n):
                     dx = int(round(best_vx * times[k]))
                     dy = int(round(best_vy * times[k]))
@@ -993,9 +1023,10 @@ def _parabolic_offset(left: float, centre: float, right: float) -> float:
 
 def _snr_from(psi_sum: np.ndarray, phi_sum: np.ndarray) -> np.ndarray:
     """SNR map Ψ/√Φ, zero where the statistical weight Φ vanishes."""
+    zero = psi_sum.dtype.type(0.0)
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.where(
-            phi_sum > _PHI_EPS, psi_sum / np.sqrt(phi_sum), 0.0
+            phi_sum > _PHI_EPS, psi_sum / np.sqrt(phi_sum), zero
         )
 
 

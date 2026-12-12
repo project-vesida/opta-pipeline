@@ -239,6 +239,7 @@ class AstrometryConfig:
     # Default OFF so first light collects data rather than dropping it;
     # detection (stacking runs in pixel space) is unaffected either way.
     skip_flagged_frames: bool = False
+    sip_2d_cubic: bool = False
 
 
 @dataclass(frozen=True)
@@ -467,6 +468,7 @@ class PipelineConfig:
                 rolling_shutter_correction=bool(ast["rolling_shutter_correction"]),
                 sip_distortion=bool(ast.get("sip_distortion", True)),
                 skip_flagged_frames=bool(ast.get("skip_flagged_frames", False)),
+                sip_2d_cubic=bool(ast.get("sip_2d_cubic", False)),
             ),
             rolling_shutter=RollingShutterConfig(
                 enabled=bool(rs["enabled"]),

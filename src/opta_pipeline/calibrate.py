@@ -221,23 +221,24 @@ def _interp_box_centres(
     gradient, smooth vignetting) is reproduced exactly out to the frame edge.
     """
     n = bg_map.shape[axis]
-    pix = np.arange(length, dtype=np.float64)
+    pix = np.arange(length, dtype=np.float32)
+    centres_f = np.asarray(centres, dtype=np.float32)
     if n == 1:
         idx0 = np.zeros(length, dtype=np.intp)
         idx1 = idx0
-        t = np.zeros(length, dtype=np.float64)
+        t = np.zeros(length, dtype=np.float32)
     else:
         # Interval index such that centres[i0] <= p < centres[i1], clipped to
         # the outermost interval; t runs outside [0, 1] there (extrapolation).
-        idx1 = np.clip(np.searchsorted(centres, pix), 1, n - 1)
+        idx1 = np.clip(np.searchsorted(centres_f, pix), 1, n - 1)
         idx0 = idx1 - 1
-        t = (pix - centres[idx0]) / (centres[idx1] - centres[idx0])
+        t = (pix - centres_f[idx0]) / (centres_f[idx1] - centres_f[idx0])
     lo = np.take(bg_map, idx0, axis=axis)
     hi = np.take(bg_map, idx1, axis=axis)
     shape = [1, 1]
     shape[axis] = length
     t = t.reshape(shape)
-    return lo + t * (hi - lo)
+    return (lo + t * (hi - lo)).astype(np.float32, copy=False)
 
 
 def estimate_background(
@@ -294,20 +295,50 @@ def estimate_background(
     n_boxes_y = len(edges_y) - 1
     n_boxes_x = len(edges_x) - 1
 
-    bg_map = np.zeros((n_boxes_y, n_boxes_x), dtype=np.float64)
+    bg_map = np.zeros((n_boxes_y, n_boxes_x), dtype=np.float32)
+
+    fh = (h // box_size) * box_size
+    fw = (w // box_size) * box_size
+    ny_f = fh // box_size
+    nx_f = fw // box_size
+    if ny_f > 0 and nx_f > 0:
+        tiles = (
+            frame[:fh, :fw]
+            .astype(np.float32, copy=False)
+            .reshape(ny_f, box_size, nx_f, box_size)
+            .transpose(0, 2, 1, 3)
+            .reshape(ny_f, nx_f, box_size * box_size)
+        )
+        med = np.median(tiles, axis=-1)
+        std = np.std(tiles, axis=-1)
+        std = np.where(std < 1e-6, np.float32(1.0), std)
+        clipped = np.where(
+            np.abs(tiles - med[..., None]) < np.float32(3.0) * std[..., None],
+            tiles,
+            np.float32(np.nan),
+        )
+        with np.errstate(all="ignore"):
+            c_med = np.nanmedian(clipped, axis=-1)
+        bg_map[:ny_f, :nx_f] = np.where(np.isfinite(c_med), c_med, med).astype(
+            np.float32, copy=False
+        )
 
     for by in range(n_boxes_y):
         for bx in range(n_boxes_x):
+            if by < ny_f and bx < nx_f:
+                continue
             y0, y1 = edges_y[by], edges_y[by + 1]
             x0, x1 = edges_x[bx], edges_x[bx + 1]
-            box = frame[y0:y1, x0:x1].astype(np.float64)
+            box = frame[y0:y1, x0:x1].astype(np.float32)
             # Sigma-clip: one pass
-            med = float(np.median(box))
-            std = float(np.std(box))
-            if std < 1e-6:
-                std = 1.0
-            clipped = box[np.abs(box - med) < 3.0 * std]
-            bg_map[by, bx] = float(np.median(clipped)) if len(clipped) > 0 else med
+            med_b = float(np.median(box))
+            std_b = float(np.std(box))
+            if std_b < 1e-6:
+                std_b = 1.0
+            clipped_b = box[np.abs(box - med_b) < 3.0 * std_b]
+            bg_map[by, bx] = (
+                float(np.median(clipped_b)) if len(clipped_b) > 0 else med_b
+            )
 
     # Reject source-contaminated boxes.  Median (not uniform/mean) filter:
     # a mean filter biases the outermost boxes of any gradient by ~step/3
@@ -328,10 +359,10 @@ def estimate_background(
 
     background = _interp_box_centres(bg_map, centres_y, h, axis=0)
     background = _interp_box_centres(background, centres_x, w, axis=1)
-    background = background.astype(np.float32)
+    background = background.astype(np.float32, copy=False)
 
     # Background RMS: MAD-based robust estimator via astropy.stats.mad_std
-    residual = frame.astype(np.float64) - background
+    residual = frame.astype(np.float32, copy=False) - background
     background_rms = float(mad_std(residual))
 
     return background, background_rms

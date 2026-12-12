@@ -68,6 +68,7 @@ from opta_pipeline.likelihood import (
     _add_shifted,
     _is_scalar_noise_rms,
     _snr_from,
+    _work_dtype,
     bound_scale_epsilon,
     gaussian_psf_kernel,
     make_psi_phi,
@@ -204,7 +205,8 @@ def blind_coarse_fine_search(
     if not _is_scalar_noise_rms(noise_rms):
         noise_rms = [float(noise_rms[i]) for i in order]
 
-    work = [np.asarray(f, dtype=np.float64) for f in frames]
+    dtype = _work_dtype(frames)
+    work = [np.asarray(f, dtype=dtype) for f in frames]
     # Bernstein bound scale of the detection contract — estimated from the
     # frames as ingested (pre median-subtraction: the quantisation ladder
     # is a property of the recorded values) and the same per-frame σ the
@@ -307,17 +309,17 @@ def blind_coarse_fine_search(
         # so accepted seeds are identical (verified: all coarse-fine tests
         # incl. the sensitivity-trade pins are unchanged).
         hb, wb = psi_seed[0].shape
-        psi0 = np.zeros((hb, wb))
-        phi0 = np.zeros((hb, wb))
+        psi0 = np.zeros((hb, wb), dtype=dtype)
+        phi0 = np.zeros((hb, wb), dtype=dtype)
         for k in range(s, e):
             psi0 += psi_seed[k]
             phi0 += phi_seed[k]
         with np.errstate(divide="ignore", invalid="ignore"):
-            snr0 = np.where(phi0 > _PHI_EPS, psi0 / np.sqrt(phi0), 0.0)
+            snr0 = np.where(phi0 > _PHI_EPS, psi0 / np.sqrt(phi0), dtype.type(0.0))
         pedestal0 = float(np.median(snr0)) / snr_corr
         for vx, vy in win_hyps:
-            psi_sum = np.zeros((hb, wb))
-            phi_sum = np.zeros((hb, wb))
+            psi_sum = np.zeros((hb, wb), dtype=dtype)
+            phi_sum = np.zeros((hb, wb), dtype=dtype)
             for k in range(s, e):
                 dx = int(round(vx * (times[k] - t_anchor) / b))
                 dy = int(round(vy * (times[k] - t_anchor) / b))
@@ -325,7 +327,7 @@ def blind_coarse_fine_search(
                 _add_shifted(phi_sum, phi_seed[k], dy, dx)
             with np.errstate(divide="ignore", invalid="ignore"):
                 snr = np.where(phi_sum > _PHI_EPS,
-                               psi_sum / np.sqrt(phi_sum), 0.0)
+                               psi_sum / np.sqrt(phi_sum), dtype.type(0.0))
             if snr_corr != 1.0:
                 snr = snr / snr_corr
             if float(snr.max()) - pedestal0 < prethreshold_sigma - 0.5:
@@ -506,8 +508,9 @@ def _score_trajectory(
     u* trials budget describes: one hypothesis, full frame, ~N(0,1) noise.
     """
     h, w = psi[0].shape
-    psi_sum = np.zeros((h, w))
-    phi_sum = np.zeros((h, w))
+    dtype = psi[0].dtype
+    psi_sum = np.zeros((h, w), dtype=dtype)
+    phi_sum = np.zeros((h, w), dtype=dtype)
     for k in range(len(psi)):
         dx = int(round(vx * float(times[k])))
         dy = int(round(vy * float(times[k])))
@@ -651,6 +654,7 @@ def _local_search(
 
     offsets = symmetric_velocity_axis(half_width, step)
     v_lim = v_max + 1e-9
+    dtype = psi[0].dtype
     best: tuple[float, float, float, float, float, float] | None = None
     for dvx in offsets:
         for dvy in offsets:
@@ -658,8 +662,8 @@ def _local_search(
             vy = vy0 + float(dvy)
             if abs(vx) > v_lim or abs(vy) > v_lim:
                 continue
-            psi_acc = np.zeros((size, size))
-            phi_acc = np.zeros((size, size))
+            psi_acc = np.zeros((size, size), dtype=dtype)
+            phi_acc = np.zeros((size, size), dtype=dtype)
             for k in range(lo, hi):
                 cx = int(round(x0 + vx * (times[k] - t_anchor)))
                 cy = int(round(y0 + vy * (times[k] - t_anchor)))
@@ -669,7 +673,7 @@ def _local_search(
                 continue
             with np.errstate(divide="ignore", invalid="ignore"):
                 snr = np.where(
-                    phi_acc > _PHI_EPS, psi_acc / np.sqrt(phi_acc), 0.0
+                    phi_acc > _PHI_EPS, psi_acc / np.sqrt(phi_acc), dtype.type(0.0)
                 )
             snr = snr - float(np.median(snr))
             iy, ix = np.unravel_index(int(np.argmax(snr)), snr.shape)

@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import numpy as np
-from scipy.ndimage import label
+from scipy.ndimage import find_objects, label
 
 __all__ = [
     "Detection",
@@ -197,20 +197,23 @@ def detect_sources(
         return []
 
     # --- Extract detections ---
-    yy, xx = np.mgrid[: frame.shape[0], : frame.shape[1]]
+    slices = find_objects(labeled)
     detections: list[Detection] = []
 
-    for comp_id in range(1, n_labels + 1):
-        mask = labeled == comp_id
-        n_pix = int(mask.sum())
+    for comp_id, sl in enumerate(slices, start=1):
+        if sl is None:
+            continue
+        sub_mask = labeled[sl] == comp_id
+        n_pix = int(sub_mask.sum())
 
         # Size filter
         if n_pix < min_pixels or n_pix > max_pixels:
             continue
 
-        xs = xx[mask].astype(np.float64)
-        ys = yy[mask].astype(np.float64)
-        vals = frame[mask].astype(np.float64)
+        ly, lx = np.nonzero(sub_mask)
+        xs = (lx + sl[1].start).astype(np.float64)
+        ys = (ly + sl[0].start).astype(np.float64)
+        vals = frame[sl][sub_mask].astype(np.float64)
 
         # Use only positive values as weights (avoid negative bias)
         weights = np.maximum(vals, 0.0)

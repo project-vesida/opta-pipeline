@@ -241,6 +241,133 @@ def _interp_box_centres(
     return (lo + t * (hi - lo)).astype(np.float32, copy=False)
 
 
+def _estimate_background_and_residual(
+    frame: np.ndarray,
+    box_size: int = 64,
+    filter_size: int = 3,
+) -> tuple[np.ndarray, float, np.ndarray]:
+    """Compute background model, MAD RMS, and residual ``frame - background``."""
+    h, w = frame.shape
+    f32 = frame.astype(np.float32, copy=False)
+    edges_y = _box_edges(h, box_size)
+    edges_x = _box_edges(w, box_size)
+    n_boxes_y = len(edges_y) - 1
+    n_boxes_x = len(edges_x) - 1
+
+    bg_map = np.zeros((n_boxes_y, n_boxes_x), dtype=np.float32)
+
+    fh = (h // box_size) * box_size
+    fw = (w // box_size) * box_size
+    ny_f = fh // box_size
+    nx_f = fw // box_size
+    if ny_f > 0 and nx_f > 0:
+        if h * w >= 1_000_000 and box_size >= 32:
+            # Mirror-symmetric subsampling about box center preserves linear gradients
+            half = box_size // 2
+            step = max(2, box_size // 16)
+            left = np.arange(0, half, step, dtype=np.intp)
+            right = (box_size - 1) - left[::-1]
+            idx = (
+                np.concatenate([left, np.array([half], dtype=np.intp), right])
+                if (box_size % 2 == 1)
+                else np.concatenate([left, right])
+            )
+            tiles = (
+                f32[:fh, :fw]
+                .reshape(ny_f, box_size, nx_f, box_size)[:, idx, :, :][:, :, :, idx]
+                .transpose(0, 2, 1, 3)
+                .reshape(ny_f, nx_f, -1)
+            )
+        else:
+            tiles = (
+                f32[:fh, :fw]
+                .reshape(ny_f, box_size, nx_f, box_size)
+                .transpose(0, 2, 1, 3)
+                .reshape(ny_f, nx_f, box_size * box_size)
+            )
+        s = np.sort(tiles, axis=-1)
+        m = s.shape[-1]
+        med = (
+            np.float32(0.5) * (s[..., m // 2 - 1] + s[..., m // 2])
+            if (m % 2 == 0)
+            else s[..., m // 2]
+        )
+        std = np.std(s, axis=-1)
+        std = np.where(std < 1e-6, np.float32(1.0), std)
+        lo_i = np.sum(s < (med - np.float32(3.0) * std)[..., None], axis=-1)
+        hi_i = np.sum(s <= (med + np.float32(3.0) * std)[..., None], axis=-1)
+        cnt = hi_i - lo_i
+        r1 = np.clip(lo_i + np.maximum(cnt - 1, 0) // 2, 0, m - 1)
+        r2 = np.clip(lo_i + np.maximum(cnt, 0) // 2, 0, m - 1)
+        c_med = np.float32(0.5) * (
+            np.take_along_axis(s, r1[..., None], axis=-1)[..., 0]
+            + np.take_along_axis(s, r2[..., None], axis=-1)[..., 0]
+        )
+        bg_map[:ny_f, :nx_f] = np.where(cnt > 0, c_med, med).astype(
+            np.float32, copy=False
+        )
+
+    for by in range(n_boxes_y):
+        for bx in range(n_boxes_x):
+            if by < ny_f and bx < nx_f:
+                continue
+            y0, y1 = edges_y[by], edges_y[by + 1]
+            x0, x1 = edges_x[bx], edges_x[bx + 1]
+            box = f32[y0:y1, x0:x1]
+            # Sigma-clip: one pass
+            med_b = float(np.median(box))
+            std_b = float(np.std(box))
+            if std_b < 1e-6:
+                std_b = 1.0
+            clipped_b = box[np.abs(box - med_b) < 3.0 * std_b]
+            bg_map[by, bx] = (
+                float(np.median(clipped_b)) if len(clipped_b) > 0 else med_b
+            )
+
+    if filter_size > 1:
+        bg_map = median_filter(bg_map, size=(filter_size, 1), mode="nearest")
+        bg_map = median_filter(bg_map, size=(1, filter_size), mode="nearest")
+
+    centres_y = (edges_y[:-1] + edges_y[1:] - 1) / 2.0
+    centres_x = (edges_x[:-1] + edges_x[1:] - 1) / 2.0
+
+    bg0 = _interp_box_centres(bg_map, centres_y, h, axis=0)
+    if n_boxes_x >= 2 and w == n_boxes_x * box_size and box_size % 2 == 0:
+        half = box_size // 2
+        background = np.empty((h, w), dtype=np.float32)
+        lo = bg0[:, :-1]
+        diff = bg0[:, 1:] - lo
+        w_int = (np.arange(box_size, dtype=np.float32) + np.float32(0.5)) / np.float32(
+            box_size
+        )
+        background[:, half : w - half] = (
+            lo[:, :, None] + diff[:, :, None] * w_int[None, None, :]
+        ).reshape(h, -1)
+        w_left = (
+            np.arange(half, dtype=np.float32) - np.float32(centres_x[0])
+        ) / np.float32(box_size)
+        background[:, :half] = lo[:, 0:1] + diff[:, 0:1] * w_left[None, :]
+        w_right = (
+            np.arange(w - half, w, dtype=np.float32) - np.float32(centres_x[-2])
+        ) / np.float32(box_size)
+        background[:, w - half :] = lo[:, -1:] + diff[:, -1:] * w_right[None, :]
+    else:
+        background = _interp_box_centres(bg0, centres_x, w, axis=1)
+        background = background.astype(np.float32, copy=False)
+
+    residual = f32 - background
+    if h * w >= 1_000_000:
+        sample = residual[::4, ::4]
+        rmed = float(np.median(sample))
+        background_rms = (
+            float(np.median(np.abs(sample - np.float32(rmed)))) * 1.482602218505602
+        )
+    else:
+        background_rms = float(mad_std(residual))
+
+    return background, background_rms, residual
+
+
 def estimate_background(
     frame: np.ndarray,
     box_size: int = 64,
@@ -289,82 +416,9 @@ def estimate_background(
         λ=5), which no clip-consistency factor fixes — see TODO.md
         (u* under-coverage item).
     """
-    h, w = frame.shape
-    edges_y = _box_edges(h, box_size)
-    edges_x = _box_edges(w, box_size)
-    n_boxes_y = len(edges_y) - 1
-    n_boxes_x = len(edges_x) - 1
-
-    bg_map = np.zeros((n_boxes_y, n_boxes_x), dtype=np.float32)
-
-    fh = (h // box_size) * box_size
-    fw = (w // box_size) * box_size
-    ny_f = fh // box_size
-    nx_f = fw // box_size
-    if ny_f > 0 and nx_f > 0:
-        tiles = (
-            frame[:fh, :fw]
-            .astype(np.float32, copy=False)
-            .reshape(ny_f, box_size, nx_f, box_size)
-            .transpose(0, 2, 1, 3)
-            .reshape(ny_f, nx_f, box_size * box_size)
-        )
-        med = np.median(tiles, axis=-1)
-        std = np.std(tiles, axis=-1)
-        std = np.where(std < 1e-6, np.float32(1.0), std)
-        clipped = np.where(
-            np.abs(tiles - med[..., None]) < np.float32(3.0) * std[..., None],
-            tiles,
-            np.float32(np.nan),
-        )
-        with np.errstate(all="ignore"):
-            c_med = np.nanmedian(clipped, axis=-1)
-        bg_map[:ny_f, :nx_f] = np.where(np.isfinite(c_med), c_med, med).astype(
-            np.float32, copy=False
-        )
-
-    for by in range(n_boxes_y):
-        for bx in range(n_boxes_x):
-            if by < ny_f and bx < nx_f:
-                continue
-            y0, y1 = edges_y[by], edges_y[by + 1]
-            x0, x1 = edges_x[bx], edges_x[bx + 1]
-            box = frame[y0:y1, x0:x1].astype(np.float32)
-            # Sigma-clip: one pass
-            med_b = float(np.median(box))
-            std_b = float(np.std(box))
-            if std_b < 1e-6:
-                std_b = 1.0
-            clipped_b = box[np.abs(box - med_b) < 3.0 * std_b]
-            bg_map[by, bx] = (
-                float(np.median(clipped_b)) if len(clipped_b) > 0 else med_b
-            )
-
-    # Reject source-contaminated boxes.  Median (not uniform/mean) filter:
-    # a mean filter biases the outermost boxes of any gradient by ~step/3
-    # regardless of boundary mode, while the median of a monotone ramp is
-    # its centre value.  Applied separably (rows, then columns) because a
-    # full 2-D median window biases the *corner* boxes of a diagonal
-    # gradient by one box-step under any boundary mode; the separable
-    # version preserves every bilinear plane a + s·y + t·x exactly while
-    # still rejecting isolated outlier boxes.
-    if filter_size > 1:
-        bg_map = median_filter(bg_map, size=(filter_size, 1), mode="nearest")
-        bg_map = median_filter(bg_map, size=(1, filter_size), mode="nearest")
-
-    # Box-centre pixel coordinates: box covering [y0, y1) has its median
-    # located at (y0 + y1 - 1) / 2 in pixel-centre coordinates.
-    centres_y = (edges_y[:-1] + edges_y[1:] - 1) / 2.0
-    centres_x = (edges_x[:-1] + edges_x[1:] - 1) / 2.0
-
-    background = _interp_box_centres(bg_map, centres_y, h, axis=0)
-    background = _interp_box_centres(background, centres_x, w, axis=1)
-    background = background.astype(np.float32, copy=False)
-
-    # Background RMS: MAD-based robust estimator via astropy.stats.mad_std
-    residual = frame.astype(np.float32, copy=False) - background
-    background_rms = float(mad_std(residual))
-
+    background, background_rms, _ = _estimate_background_and_residual(
+        frame, box_size=box_size, filter_size=filter_size
+    )
     return background, background_rms
 
 
@@ -409,29 +463,28 @@ def calibrate_frame(
     CalibratedFrame
         Calibrated frame with metadata.
     """
-    cal = raw.astype(np.float32)
-    dark_sub = False
-    flat_corr = False
-
-    if master_dark is not None:
-        cal -= master_dark.astype(np.float32)
-        dark_sub = True
-
-    if master_flat is not None:
-        flat = master_flat.astype(np.float32)
-        nonzero = flat > 0.1
-        cal[nonzero] /= flat[nonzero]
-        flat_corr = True
+    dark_sub = master_dark is not None
+    flat_corr = master_flat is not None
+    if dark_sub or flat_corr:
+        cal = raw.astype(np.float32, copy=True)
+        if master_dark is not None:
+            cal -= master_dark.astype(np.float32, copy=False)
+        if master_flat is not None:
+            flat = master_flat.astype(np.float32, copy=False)
+            nonzero = flat > 0.1
+            cal[nonzero] /= flat[nonzero]
+    else:
+        cal = raw
 
     if subtract_background:
-        background, bg_rms = estimate_background(
+        background, bg_rms, cal = _estimate_background_and_residual(
             cal,
             background_box_size,
             background_filter_size,
         )
-        cal -= background
         bg_sub = True
     else:
+        cal = cal.astype(np.float32, copy=(cal is raw))
         background = np.zeros_like(cal)
         bg_rms = float("nan")
         bg_sub = False

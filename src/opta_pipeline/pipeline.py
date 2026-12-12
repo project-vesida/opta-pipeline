@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -578,17 +580,19 @@ def _calibrate_batch(
     config: PipelineConfig,
 ) -> list[_CalibratedBatchFrame]:
     """Calibrate a frame sequence once for stack-backed batch processing."""
-    calibrated: list[_CalibratedBatchFrame] = []
-    expected_shape: tuple[int, int] | None = None
-    for raw, ctx in frames:
-        if expected_shape is None:
-            expected_shape = raw.shape
-        elif raw.shape != expected_shape:
+    frame_list = list(frames)
+    if not frame_list:
+        return []
+    expected_shape = frame_list[0][0].shape
+    for raw, _ctx in frame_list[1:]:
+        if raw.shape != expected_shape:
             raise ValueError(
                 f"All frames in a stack must share one shape; got {raw.shape} "
                 f"after {expected_shape}"
             )
 
+    def _cal_one(item: tuple[np.ndarray, FrameContext]) -> _CalibratedBatchFrame:
+        raw, ctx = item
         cal = calibrate_frame(
             raw,
             master_dark=ctx.master_dark,
@@ -597,14 +601,18 @@ def _calibrate_batch(
             background_box_size=config.calibration.background_box_size,
             background_filter_size=config.calibration.background_filter_size,
         )
-        calibrated.append(
-            _CalibratedBatchFrame(
-                data=cal.data,
-                noise_rms=max(cal.background_rms, 1.0),
-                ctx=ctx,
-            )
+        return _CalibratedBatchFrame(
+            data=cal.data,
+            noise_rms=max(cal.background_rms, 1.0),
+            ctx=ctx,
         )
-    return calibrated
+
+    n_pix = expected_shape[0] * expected_shape[1]
+    workers = min(4, os.cpu_count() or 1)
+    if workers > 1 and len(frame_list) >= 4 and n_pix >= 1_000_000:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            return list(ex.map(_cal_one, frame_list))
+    return [_cal_one(item) for item in frame_list]
 
 
 def _frame_times_relative_to_midpass(
@@ -1704,11 +1712,32 @@ def run_pipeline(
         config = PipelineConfig.default()
 
     frame_list = list(frames)
-    frame_dets: list[FrameDetections] = []
-    for raw, ctx in frame_list:
-        fd = run_frame(raw, ctx, config=config, catalog_backend=catalog_backend)
-        if fd is not None:
-            frame_dets.append(fd)
+    workers = min(4, os.cpu_count() or 1)
+    if (
+        workers > 1
+        and len(frame_list) >= 4
+        and frame_list[0][0].size >= 1_000_000
+        and all(bool(ctx.star_matches) for _raw, ctx in frame_list)
+    ):
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(
+                ex.map(
+                    lambda item: run_frame(
+                        item[0],
+                        item[1],
+                        config=config,
+                        catalog_backend=catalog_backend,
+                    ),
+                    frame_list,
+                )
+            )
+        frame_dets = [fd for fd in results if fd is not None]
+    else:
+        frame_dets = []
+        for raw, ctx in frame_list:
+            fd = run_frame(raw, ctx, config=config, catalog_backend=catalog_backend)
+            if fd is not None:
+                frame_dets.append(fd)
 
     tracklets = _link_frame_detections(frame_dets, config)
     if not config.stacking.enabled:

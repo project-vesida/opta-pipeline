@@ -34,7 +34,7 @@ frame_format:
   bitdepth: 16
   compression: rice            # fpack/rice, 3-5x lossless compression
   required_headers:
-    - DATE-OBS                 # ISO 8601 UTC timestamp of exposure start
+    - DATE-OBS                 # ISO 8601 UTC timestamp of mid-exposure
     - NODE-ID                  # node identifier string
     - EXPTIME                  # exposure time in seconds
     - INSTRUME                 # sensor model (IMX585)
@@ -125,7 +125,7 @@ output:
   fields:                       # required I-02 fields
     - ra                        # degrees, J2000
     - dec                       # degrees, J2000
-    - utc                       # ISO 8601 UTC
+    - utc                       # Modified Julian Date, UTC
     - sigma_ra                  # arcsec, per-axis
     - sigma_dec                 # arcsec, per-axis
     - object_id                 # TLE NORAD ID if matched, null otherwise

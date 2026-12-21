@@ -81,6 +81,23 @@ def _make_frame(
     )
 
 
+def _great_circle_point(
+    ra0: float, dec0: float, east: float, north: float, arc_arcsec: float
+) -> tuple[float, float]:
+    """(ra, dec) after `arc_arcsec` along the great circle heading (east, north)."""
+    a, d, s = math.radians(ra0), math.radians(dec0), math.radians(arc_arcsec / 3600.0)
+    norm = math.hypot(east, north) or 1.0
+    ue, un = east / norm, north / norm
+    start = (math.cos(d) * math.cos(a), math.cos(d) * math.sin(a), math.sin(d))
+    e_hat = (-math.sin(a), math.cos(a), 0.0)
+    n_hat = (-math.sin(d) * math.cos(a), -math.sin(d) * math.sin(a), math.cos(d))
+    x, y, z = (
+        math.cos(s) * c + math.sin(s) * (ue * e + un * n)
+        for c, e, n in zip(start, e_hat, n_hat)
+    )
+    return math.degrees(math.atan2(y, x)), math.degrees(math.asin(z))
+
+
 def _straight_line_frames(
     n_frames: int = 10,
     ra0: float = 135.0,
@@ -91,19 +108,22 @@ def _straight_line_frames(
     rng: np.random.Generator | None = None,
     dt_s: float = 0.04,  # 25 fps — 500 arcsec/s × 0.04s = 20 arcsec/frame
 ) -> list[FrameDetections]:
-    """Synthetic satellite: constant angular velocity, one detection per frame.
+    """Synthetic satellite: constant-rate great circle, one detection per frame.
 
+    The rates are the east (RA·cos(dec)) and north components at (ra0, dec0).
     RA is emitted in the canonical [0, 360) convention (as astrometry would
     produce), so a track started near RA 360 crosses the 0/360 branch cut.
     """
     if rng is None:
         rng = np.random.default_rng(0)
     cos_dec = math.cos(math.radians(dec0))
+    rate = math.hypot(ra_rate_arcsec_s, dec_rate_arcsec_s)
     frames = []
     for i in range(n_frames):
         t_s = i * dt_s
-        ra = ra0 + (ra_rate_arcsec_s * t_s) / (cos_dec * 3600.0)
-        dec = dec0 + dec_rate_arcsec_s * t_s / 3600.0
+        ra, dec = _great_circle_point(
+            ra0, dec0, ra_rate_arcsec_s, dec_rate_arcsec_s, rate * t_s
+        )
         if noise_arcsec > 0:
             ra += rng.normal(0, noise_arcsec / (cos_dec * 3600.0))
             dec += rng.normal(0, noise_arcsec / 3600.0)
@@ -279,6 +299,62 @@ class TestGapTolerance:
         )
         # Should produce two separate tracklets (before and after gap)
         assert len(tracklets) == 2
+
+
+# ---------------------------------------------------------------------------
+# 5a. Great-circle motion at high declination
+# ---------------------------------------------------------------------------
+
+
+class TestGreatCircleMotion:
+    """A noise-free 0.5 deg/s great circle must link whole at any declination.
+
+    With first-order fits in RA/Dec the residual grew with arc length and
+    tan(dec): 25 arcsec RMS over 5 s at Dec 60, above the 15 arcsec gate, so
+    the track was rejected.
+    """
+
+    @pytest.mark.parametrize(
+        ("dec0", "duration_s"),
+        [(0.0, 5.0), (45.0, 5.0), (60.0, 5.0), (75.0, 5.0), (-60.0, 5.0), (47.0, 25.0)],
+    )
+    @pytest.mark.parametrize("heading", [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+    def test_links_into_one_tracklet(
+        self, dec0: float, duration_s: float, heading: tuple[float, float]
+    ) -> None:
+        n = int(duration_s * 25)
+        norm = math.hypot(*heading)
+        frames = _straight_line_frames(
+            n_frames=n,
+            ra0=359.0,  # also crosses the 0/360 branch cut
+            dec0=dec0,
+            ra_rate_arcsec_s=1800.0 * heading[0] / norm,
+            dec_rate_arcsec_s=1800.0 * heading[1] / norm,
+        )
+        tracklets = link_detections(frames, max_rms_arcsec=15.0)
+        assert [len(t.points) for t in tracklets] == [n]
+        assert tracklets[0].rms_arcsec < 0.01
+        rate = math.hypot(
+            tracklets[0].ra_rate_arcsec_s, tracklets[0].dec_rate_arcsec_s
+        )
+        assert rate == pytest.approx(1800.0, rel=1e-6)
+
+    def test_curved_track_is_still_rejected(self) -> None:
+        """The QC keeps rejecting motion that is not constant-rate."""
+        frames = _straight_line_frames(n_frames=50, dec0=60.0)
+        bent = [
+            _make_frame(
+                [
+                    _make_astro(
+                        f.detections[0].ra_deg,
+                        f.detections[0].dec_deg + 0.02 * ((i - 25) / 25) ** 2,
+                    )
+                ],
+                i,
+            )
+            for i, f in enumerate(frames)
+        ]
+        assert link_detections(bent, max_rms_arcsec=15.0) == []
 
 
 # ---------------------------------------------------------------------------

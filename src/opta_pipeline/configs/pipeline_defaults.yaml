@@ -69,6 +69,7 @@ astrometry:
   # absolute 4.0" was 0.17 px at this scale — sub-pixel-impossible.
   max_residual_arcsec: derived
   rolling_shutter_correction: true  # T-03: correct centroid bias for rolling shutter
+  annual_aberration_correction: false  # false = positions relative to catalog star places (up to 20.8 arcsec off for an Earth satellite), angle_kind STAR_RELATIVE; true = that annual aberration taken out, angle_kind TOPOCENTRIC_ASTROMETRIC. Leave false for synthetic frames: their stars carry no aberration
   sip_distortion: true         # T-11: fit a radial SIP term (wide-prime barrel); falls back to linear when absent
   sip_2d_cubic: false          # opt-in 3rd-order 2-D SIP (decentred/tilted wide primes when n >= 24)
   skip_flagged_frames: false   # OpTA.NOD.ACC accuracy_flag policy: false = annotate-only (tracklets carry wcs_accuracy_flagged); true = exclude flagged frames from astrometry. Keep false for first light (collect, don't drop).
@@ -132,3 +133,4 @@ output:
     - node_id                   # node identifier
   optional_fields:              # absent = unknown
     - predicted                 # true: position computed from a stack, not measured on this frame
+    - angle_kind                # STAR_RELATIVE or TOPOCENTRIC_ASTROMETRIC, see docs/interfaces.md

@@ -34,7 +34,7 @@ flattens tracklets into JSON records, one per observation:
 {"ra": 135.02, "dec": 45.01, "utc": 60000.0417,
  "sigma_ra": 3.2, "sigma_dec": 3.1,
  "object_id": "TRK-0001", "node_id": "NODE-01",
- "predicted": false}
+ "predicted": false, "angle_kind": "STAR_RELATIVE"}
 ```
 
 `ra`, `dec` are degrees in the J2000 frame (the plate solve fits against J2000 catalog positions).
@@ -54,6 +54,21 @@ as unknown. `true` means that the target was too faint on this frame (local SNR 
   contained: the rolling-shutter error of the fitted velocity.
 - Measured points keep a centroiding error of 0.3 px, whatever their SNR.
 
+`angle_kind` is an optional key that says what `ra`, `dec` are. The pipeline always writes it, and a
+reader treats a record without it as unknown. The setting `astrometry.annual_aberration_correction`
+decides which of the two it is, one value for a whole run:
+
+| `angle_kind` | Setting | Meaning |
+|---|---|---|
+| `STAR_RELATIVE` | `false` (default) | Position relative to the catalog places of the stars. The stars are seen displaced towards the Earth's velocity by up to 20.8 arcsec (annual aberration); a satellite moves with the Earth and is not. So its position is off by the same amount against the velocity. |
+| `TOPOCENTRIC_ASTROMETRIC` | `true` | That offset is taken out: direction from the station in the axes of the GCRS (ICRS axes). |
+
+A reader that corrects the aberration itself must do so for `STAR_RELATIVE` only, otherwise it is
+corrected twice. In both cases the direction is from the station, not from the centre of the Earth, and
+the light time from the satellite to the station is not removed: `utc` is the time of reception. The
+aberration from the rotation of the Earth acts on stars and satellite alike and needs no correction.
+Synthetic frames from `opta_pipeline.synth` contain no aberration; leave the setting off for them.
+
 ## CCSDS Tracking Data Message
 
 `opta_pipeline.tdm` writes the same tracklets as a CCSDS TDM (503.0-B-2, KVN), the interagency exchange
@@ -64,6 +79,12 @@ a station hands to the Vesida catalog and to anyone else who consumes optical tr
 A segment with predicted points says how many after `META_START`: `COMMENT VESIDA_PREDICTED_POINTS = 25`,
 followed by a sentence in plain words. The TDM has no field for this on a single observation; which
 points of a mixed segment are predicted is only in the I-02 records.
+
+`COMMENT VESIDA_ANGLE_KIND = ...` gives the `angle_kind` of the segment. For `TOPOCENTRIC_ASTROMETRIC`
+the metadata also has `CORRECTION_ABERRATION_YEARLY = 0.0056932` (the constant of aberration in degrees)
+and `CORRECTIONS_APPLIED = YES`. The value only names the correction: the shift that was applied is a
+vector and depends on the direction, so the original angles cannot be recreated from it. For
+`STAR_RELATIVE` a sentence says that the aberration is not corrected, and there is no correction keyword.
 
 ```python
 from opta_pipeline.tdm import write_tdm

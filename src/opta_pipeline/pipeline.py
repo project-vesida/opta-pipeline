@@ -31,6 +31,8 @@ import numpy as np
 from scipy.spatial import KDTree
 
 from opta_pipeline.astrometry import (
+    ANGLE_KIND_CORRECTED,
+    ANGLE_KIND_UNCORRECTED,
     StarMatch,
     WCSSolution,
     _check_accuracy,
@@ -732,14 +734,27 @@ def run_frame(
         )
         return None
 
-    astro = astrometrise_detections(streaks, wcs)
+    return _frame_detections(streaks, wcs, ctx, config)
 
+
+def _frame_detections(
+    detections: list[Detection],
+    wcs: WCSSolution,
+    ctx: FrameContext,
+    config: PipelineConfig,
+) -> FrameDetections:
+    """Sky positions of one frame, with the statement of what they are."""
+    corrected = config.astrometry.annual_aberration_correction
+    astro = astrometrise_detections(
+        detections, wcs, aberration_utc_mjd=ctx.utc_mjd if corrected else None
+    )
     return FrameDetections(
         detections=tuple(astro),
         utc_mjd=ctx.utc_mjd,
         frame_id=ctx.frame_id,
         node_id=ctx.node_id,
         wcs_accuracy_flag=wcs.accuracy_flag,
+        angle_kind=ANGLE_KIND_CORRECTED if corrected else ANGLE_KIND_UNCORRECTED,
     )
 
 
@@ -1359,16 +1374,7 @@ def run_track_and_stack(
         if not pixel_dets:
             continue
 
-        astro = astrometrise_detections(pixel_dets, wcs)
-        frame_dets.append(
-            FrameDetections(
-                detections=tuple(astro),
-                utc_mjd=item.ctx.utc_mjd,
-                frame_id=item.ctx.frame_id,
-                node_id=item.ctx.node_id,
-                wcs_accuracy_flag=wcs.accuracy_flag,
-            )
-        )
+        frame_dets.append(_frame_detections(pixel_dets, wcs, item.ctx, config))
 
     tracklets = _link_frame_detections(frame_dets, config)
     return StackedPipelineResult(

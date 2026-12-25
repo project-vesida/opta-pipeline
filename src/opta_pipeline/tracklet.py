@@ -39,10 +39,10 @@ I-02 record format (JSON)
     {"ra": float, "dec": float, "utc": float,
      "sigma_ra": float, "sigma_dec": float,
      "object_id": str, "node_id": str,
-     "predicted": bool}
+     "predicted": bool, "angle_kind": str}
 
 where utc is Modified Julian Date (MJD) and angles are in degrees/arcsec.
-`predicted` is optional for readers: absent means unknown.
+`predicted` and `angle_kind` are optional for readers: absent means unknown.
 """
 
 from __future__ import annotations
@@ -92,6 +92,10 @@ class FrameDetections:
         still emitted (annotate-only default: first light collects data
         rather than dropping it) but tracklets containing such frames carry
         ``Tracklet.wcs_accuracy_flagged`` for downstream QC.
+    angle_kind : str | None
+        What the positions are: `ANGLE_KIND_CORRECTED` or
+        `ANGLE_KIND_UNCORRECTED` of `opta_pipeline.astrometry`.  The pipeline
+        always sets it; None means not stated (frames built by hand).
     """
 
     detections: tuple[AstrometricDetection, ...] = field(hash=False, compare=False)
@@ -99,6 +103,7 @@ class FrameDetections:
     frame_id: int
     node_id: str
     wcs_accuracy_flag: bool = False
+    angle_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +160,9 @@ class Tracklet:
         collects data (``AstrometryConfig.skip_flagged_frames`` opts into
         dropping flagged frames instead).  Not part of the I-02 record
         format, which is an interface spec (:meth:`to_records` unchanged).
+    angle_kind : str | None
+        See `FrameDetections`.  One value for the whole tracklet; written to
+        every I-02 record and to the TDM segment unless None.
     """
 
     points: tuple[TrackletPoint, ...] = field(hash=False, compare=False)
@@ -164,9 +172,11 @@ class Tracklet:
     ra_rate_arcsec_s: float
     dec_rate_arcsec_s: float
     wcs_accuracy_flagged: bool = False
+    angle_kind: str | None = None
 
     def to_records(self) -> list[dict[str, object]]:
         """Serialize to a list of I-02 JSON-compatible dicts."""
+        kind = {} if self.angle_kind is None else {"angle_kind": self.angle_kind}
         return [
             {
                 "ra": p.ra_deg,
@@ -177,6 +187,7 @@ class Tracklet:
                 "object_id": self.object_id,
                 "node_id": self.node_id,
                 "predicted": p.predicted,
+                **kind,
             }
             for p in self.points
         ]
@@ -320,6 +331,12 @@ def link_detections(
         return []
 
     sorted_frames = sorted(frames, key=lambda f: f.utc_mjd)
+    angle_kinds = {f.angle_kind for f in sorted_frames}
+    if len(angle_kinds) > 1:
+        raise ValueError(
+            "frames have different angle_kind: "
+            + ", ".join(sorted(map(str, angle_kinds)))
+        )
 
     # Each active tracklet stores its points, one per-point flag recording
     # whether the point's frame of origin failed the OpTA.NOD.ACC plate-solve
@@ -473,6 +490,7 @@ def link_detections(
                 ra_rate_arcsec_s=ra_rate,
                 dec_rate_arcsec_s=dec_rate,
                 wcs_accuracy_flagged=any(flags),
+                angle_kind=sorted_frames[0].angle_kind,
             )
         )
 

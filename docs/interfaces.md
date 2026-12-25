@@ -57,3 +57,38 @@ write_tdm(tracklets, "night.tdm", originator="VESIDA", participant_1="NODE-01")
 Plate solving needs star positions. The default backend is a procedural catalog (deterministic,
 offline, good for tests and first light). For real sky use `GaiaDR3Catalog.from_extract` with a local
 Gaia DR3 extract; `GaiaDR3Catalog.write_extract` defines the on-disk format.
+
+## Lens calibration
+
+By default the plate solve fits the lens distortion again in every frame. With few matched stars that is
+noisy at the frame edge. The distortion can be measured once on a star-rich frame and kept:
+
+```python
+from opta_pipeline.config import PipelineConfig
+from opta_pipeline.ingest import star_matches_from_corr
+from opta_pipeline.lens import fit_lens_calibration
+
+gate = PipelineConfig.default().astrometry.max_residual_arcsec
+matches = star_matches_from_corr("corr.fits")
+lens = fit_lens_calibration(matches, (2160, 3840), gate, node_id="NODE-01", temp_c=-3.5)
+lens.save("lens.yaml")
+```
+
+The fit needs at least 100 matched stars, some of them in each corner of the frame. Use 400 or more if you
+can: every later frame inherits the error of the calibration, and at 0.3 px centroid noise little more than
+100 stars can already leave over 10 arcsec at a corner. Set
+`astrometry.lens_calibration: lens.yaml` in the pipeline config to use the file; a relative path starts at
+the folder of the config file. The default `null` keeps the fit per frame.
+
+| Key | Meaning |
+|---|---|
+| `format_version` | 1 |
+| `frame_shape` | `[height, width]` of the frames, pixels |
+| `a1`, `a2` | A measured offset from the optical centre is multiplied by `1 + a1·r² + a2·r⁴`, with `r` = 1 at half the frame diagonal |
+| `cx`, `cy` | Optical centre, pixels |
+| `n_stars`, `rms_arcsec` | Stars in the fit and their 2-D RMS residual |
+| `node_id`, `utc_mjd`, `temp_c` | Station, time (MJD) and temperature (degrees Celsius) of the calibration frame; each may be `null` |
+
+A calibration holds for one lens, focus setting and frame shape. Frames of another shape raise a
+`ValueError`. With a calibration, a plate fit on fewer than 8 stars always carries `accuracy_flag`, because
+its residuals cannot show an error.

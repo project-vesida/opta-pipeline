@@ -95,7 +95,8 @@ class WCSSolution:
     Attributes
     ----------
     crpix1, crpix2 : float
-        Reference pixel (1-indexed FITS convention).
+        Reference pixel, 0-indexed like the detection centroids.  Add 1 when
+        writing a FITS header, where CRPIX is 1-indexed.
     crval1, crval2 : float
         Sky coordinates at reference pixel (degrees, J2000).
     cd1_1, cd1_2, cd2_1, cd2_2 : float
@@ -356,7 +357,7 @@ def fit_wcs(
     if len(matches) < 3:
         raise ValueError("At least 3 star matches required for WCS fit")
 
-    # Reference pixel: frame center (FITS 0-indexed)
+    # Reference pixel: frame center (0-indexed pixels)
     if frame_shape is not None:
         h, w = frame_shape
         crpix1 = w / 2.0

@@ -74,7 +74,7 @@ class FrameHeader:
     Attributes
     ----------
     date_obs : str
-        ISO 8601 UTC start-of-exposure timestamp (from DATE-OBS).
+        ISO 8601 UTC mid-exposure timestamp (from DATE-OBS).
     node_id : str
         Node identifier string (from NODE-ID).
     exptime_s : float

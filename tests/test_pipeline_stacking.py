@@ -391,6 +391,7 @@ def test_flush_forwards_catalog_backend_to_stacked_search(
         config=None,
         *,
         catalog_backend=None,
+        pointing_tracker=None,
         velocity_prior=None,
     ):
         seen["catalog_backend"] = catalog_backend

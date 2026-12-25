@@ -56,6 +56,7 @@ from opta_pipeline.likelihood import (
     matched_streak_kernel,
     median_subtraction_safe,
     poisson_tail_threshold,
+    predicted_position_sigma_px,
     quantisation_step_e,
     temporal_median_subtract,
 )
@@ -749,14 +750,18 @@ def _likelihood_stack_and_detect(
     velocity_prior: VelocityPrior | None,
     star_masks: list[np.ndarray] | None,
     subtract_static: bool,
-) -> tuple[StackResult, list[Detection], list[tuple[float, float]]]:
+) -> tuple[
+    StackResult, list[Detection], list[tuple[float, float]], list[float]
+]:
     """ψ/φ trajectory search + trials-corrected detection on the SNR map.
 
-    Returns ``(stack_result, detections, velocities)`` with one velocity
-    vector per detection: in blind coarse-to-fine mode each accepted
-    candidate carries its *own* velocity (assessment F7 — multi-object);
-    the prior/single-stage paths return the winning hypothesis for every
-    detection.
+    Returns ``(stack_result, detections, velocities, map_snrs)``.
+    ``map_snrs`` is each detection's SNR on the stacked map; the ``snr`` of a
+    prior/single-stage detection is a component SNR and differs from it.
+    There is one velocity vector per detection: in blind coarse-to-fine mode
+    each accepted candidate carries its *own* velocity (assessment F7 —
+    multi-object); the prior/single-stage paths return the winning hypothesis
+    for every detection.
 
     Blind mode (no prior, ``stacking.coarse_to_fine``) delegates to
     :func:`~opta_pipeline.coarse_fine.blind_coarse_fine_search`: windowed
@@ -909,7 +914,7 @@ def _likelihood_stack_and_detect(
             peak_snr=peak,
             response_grid=None,
         )
-        return adapter, dets, velocities
+        return adapter, dets, velocities, [d.snr for d in dets]
 
     if velocity_prior is not None:
         stacker = PsiPhiStacker.from_prior(
@@ -994,18 +999,18 @@ def _likelihood_stack_and_detect(
             max_frac,
         )
     ]
-    flux_corrected = [
-        replace(
-            det,
-            flux_e=float(
-                lres.flux_map[
-                    min(max(int(round(det.y)), 0), lres.flux_map.shape[0] - 1),
-                    min(max(int(round(det.x)), 0), lres.flux_map.shape[1] - 1),
-                ]
-            ),
+    peak_pixels = [
+        (
+            min(max(int(round(det.y)), 0), lres.flux_map.shape[0] - 1),
+            min(max(int(round(det.x)), 0), lres.flux_map.shape[1] - 1),
         )
         for det in dets
     ]
+    flux_corrected = [
+        replace(det, flux_e=float(lres.flux_map[pixel]))
+        for det, pixel in zip(dets, peak_pixels)
+    ]
+    map_snrs = [float(detection_map[pixel]) for pixel in peak_pixels]
 
     adapter = StackResult(
         stacked=lres.snr_map,
@@ -1019,7 +1024,7 @@ def _likelihood_stack_and_detect(
     velocities = [
         (lres.best_vx_px_s, lres.best_vy_px_s) for _ in flux_corrected
     ]
-    return adapter, flux_corrected, velocities
+    return adapter, flux_corrected, velocities, map_snrs
 
 
 def run_track_and_stack(
@@ -1156,7 +1161,7 @@ def run_track_and_stack(
         v_search_max, t_span_s, config.stacking.psf_sigma_px
     )
 
-    stack_result, stacked_dets, det_velocities = _likelihood_stack_and_detect(
+    stack_result, stacked_dets, det_velocities, map_snrs = _likelihood_stack_and_detect(
         calibrated,
         frame_times_s,
         config,
@@ -1229,11 +1234,11 @@ def run_track_and_stack(
     # objects (e2e findings #11/#12).  Fallback (predicted) points lie on
     # the stack's velocity solution by construction, so for them the
     # linear-fit QC is a consistency check, not independent evidence — the
-    # detection claim rests on the trials-corrected stacked SNR, and the
-    # measured/forced distinction stays auditable in each point's per-frame
-    # SNR (downstream weighting treats all points equally; nothing
-    # double-counts fallback points as measured astrometry).  Accepted
-    # refinements are deliberately NOT gated on consistency with the
+    # detection claim rests on the trials-corrected stacked SNR.  They are
+    # marked ``predicted`` (I-02 key, TDM comment) and get their sigma from
+    # the stack (predicted_position_sigma_px), because a fit that takes them
+    # as independent measurements weights the tracklet far too strongly.
+    # Accepted refinements are deliberately NOT gated on consistency with the
     # prediction: a bright interloper (star residual, blend) refining away
     # from the predicted line is honest evidence that the component is not
     # a clean linear mover, and the linear-fit QC uses exactly that
@@ -1265,6 +1270,17 @@ def run_track_and_stack(
         else psf_kernel
         for (vx, vy) in det_velocities
     ]
+
+    t_rms_s = float(np.sqrt(np.mean(np.square(frame_times_s))))
+    cadence_s = _frame_cadence_s(frame_times_s)
+    if velocity_prior is not None:
+        velocity_step_px_s = velocity_prior.step_px_s
+    elif config.stacking.coarse_to_fine:
+        # Ends at the finest step the window resolves, which is the lower
+        # limit inside predicted_position_sigma_px.
+        velocity_step_px_s = 0.0
+    else:
+        velocity_step_px_s = config.stacking.velocity_step_px_s
 
     frame_dets: list[FrameDetections] = []
     for idx, (item, t_s, wcs) in enumerate(
@@ -1325,6 +1341,18 @@ def run_track_and_stack(
                     flux_e=flux,
                     is_streak=True,
                     fwhm_px=det.fwhm_px,
+                    predicted=not m.refined,
+                    position_sigma_px=None
+                    if m.refined
+                    else predicted_position_sigma_px(
+                        t_s,
+                        t_rms_s=t_rms_s,
+                        t_span_s=t_span_s,
+                        stack_snr=map_snrs[j],
+                        velocity_step_px_s=velocity_step_px_s,
+                        psf_sigma_px=config.stacking.psf_sigma_px,
+                        trail_px=math.hypot(det_vx, det_vy) * cadence_s,
+                    ),
                 )
             )
 

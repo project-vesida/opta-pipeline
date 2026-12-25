@@ -151,6 +151,7 @@ __all__ = [
     "matched_streak_kernel",
     "median_subtraction_safe",
     "poisson_tail_threshold",
+    "predicted_position_sigma_px",
     "quantisation_step_e",
     "streak_length_px",
     "streak_psf_kernel",
@@ -1011,6 +1012,68 @@ def forced_measurement(
         flux_e=flux,
         refined=False,
     )
+
+
+# Part of the within-exposure trail that acts as a uniform position error at the
+# reference epoch.  This and the full trail over the window span, below, are
+# EMPIRICAL: set on simulated movers with trails of 2.4 to 8 px, not derived.
+# tests/test_predicted_points.py repeats a small version.
+_TRAIL_POSITION_FRACTION = 0.25
+
+
+def predicted_position_sigma_px(
+    t_s: float,
+    *,
+    t_rms_s: float,
+    t_span_s: float,
+    stack_snr: float,
+    velocity_step_px_s: float,
+    psf_sigma_px: float,
+    trail_px: float = 0.0,
+) -> float:
+    """Per-axis 1-sigma (px) of ``peak + velocity * t_s`` from one stack.
+
+    Sum of three independent parts:
+
+    * photon noise of the stacked centroid, ``sqrt(2) * psf_sigma / SNR``,
+      and of the velocity, which acts at ``t_s`` with the lever
+      ``t_s / t_rms_s``;
+    * the search lattice: the peak is known to one pixel and the velocity to
+      one step, each uniform.  The step cannot count as finer than one PSF
+      width over the window, because the stack shifts by whole pixels;
+    * the trail within one exposure.  The round search kernel sees a flat top
+      along it, so position and velocity are poorly fixed in that direction.
+      One number serves both axes, so it is too large across the trail, and
+      for a strong stack also along it.
+
+    Not contained: errors that all points of a tracklet share for other
+    reasons (plate solution, timing, readout skew of the fitted velocity).
+    The points of one stack are NOT independent whatever their sigma: they
+    all follow from one position and one velocity.
+
+    Parameters
+    ----------
+    t_s : float
+        Time from the reference epoch of the stack (s).
+    t_rms_s, t_span_s : float
+        RMS of the frame times about the reference epoch, and their span (s).
+    stack_snr : float
+        SNR of the peak on the stacked SNR map (not a per-frame SNR).
+    velocity_step_px_s : float
+        Step of the velocity search (px/s).
+    psf_sigma_px : float
+        PSF sigma of the matched filter (px).
+    trail_px : float
+        Length of the trail within one exposure (px).
+    """
+    centroid = math.sqrt(2.0) * psf_sigma_px / max(stack_snr, 1.0)
+    lever = t_s / t_rms_s if t_rms_s > 0.0 else 0.0
+    window = t_s / t_span_s if t_span_s > 0.0 else 0.0
+    if t_span_s > 0.0:
+        velocity_step_px_s = max(velocity_step_px_s, 2.355 * psf_sigma_px / t_span_s)
+    lattice = 1.0 + (velocity_step_px_s * t_s) ** 2
+    trail = trail_px**2 * (_TRAIL_POSITION_FRACTION**2 + window**2)
+    return math.sqrt(centroid**2 * (1.0 + lever**2) + (lattice + trail) / 12.0)
 
 
 def _parabolic_offset(left: float, centre: float, right: float) -> float:

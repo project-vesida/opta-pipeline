@@ -38,9 +38,11 @@ I-02 record format (JSON)
 --------------------------
     {"ra": float, "dec": float, "utc": float,
      "sigma_ra": float, "sigma_dec": float,
-     "object_id": str, "node_id": str}
+     "object_id": str, "node_id": str,
+     "predicted": bool}
 
 where utc is Modified Julian Date (MJD) and angles are in degrees/arcsec.
+`predicted` is optional for readers: absent means unknown.
 """
 
 from __future__ import annotations
@@ -111,6 +113,10 @@ class TrackletPoint:
         Observation time (MJD).
     sigma_ra_arcsec, sigma_dec_arcsec : float
         Per-axis position uncertainty from the WCS solution (arcsec).
+    predicted : bool
+        True if the position was computed from a track-and-stack solution, not
+        measured on this frame.  The predicted points of one tracklet follow
+        from one position and one velocity: they are not independent.
     """
 
     ra_deg: float
@@ -118,6 +124,7 @@ class TrackletPoint:
     utc_mjd: float
     sigma_ra_arcsec: float
     sigma_dec_arcsec: float
+    predicted: bool = False
 
 
 @dataclass(frozen=True)
@@ -169,6 +176,7 @@ class Tracklet:
                 "sigma_dec": p.sigma_dec_arcsec,
                 "object_id": self.object_id,
                 "node_id": self.node_id,
+                "predicted": p.predicted,
             }
             for p in self.points
         ]
@@ -351,6 +359,7 @@ def link_detections(
                     utc_mjd=frame.utc_mjd,
                     sigma_ra_arcsec=d.sigma_ra_arcsec,
                     sigma_dec_arcsec=d.sigma_dec_arcsec,
+                    predicted=d.detection.predicted,
                 )
                 active.append(([pt], [frame.wcs_accuracy_flag], frame.frame_id))
             continue
@@ -407,6 +416,7 @@ def link_detections(
                     utc_mjd=frame.utc_mjd,
                     sigma_ra_arcsec=d.sigma_ra_arcsec,
                     sigma_dec_arcsec=d.sigma_dec_arcsec,
+                    predicted=d.detection.predicted,
                 )
             )
             flags.append(frame.wcs_accuracy_flag)
@@ -433,6 +443,7 @@ def link_detections(
                 utc_mjd=frame.utc_mjd,
                 sigma_ra_arcsec=d.sigma_ra_arcsec,
                 sigma_dec_arcsec=d.sigma_dec_arcsec,
+                predicted=d.detection.predicted,
             )
             new_active.append(([pt], [frame.wcs_accuracy_flag], frame.frame_id))
 

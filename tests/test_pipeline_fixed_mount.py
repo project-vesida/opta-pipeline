@@ -129,3 +129,35 @@ def test_every_entry_point_hands_the_tracker_on(
 ) -> None:
     run(frames, _stack_config(), pointing_tracker=PointingTracker())
     assert len(blind_solves) == 1
+
+
+def test_status_follows_frames_without_a_streak(
+    frames: Frames, blind_solves: list[int]
+) -> None:
+    """Ten minutes after a pass a clear frame, after twenty a covered one."""
+    tracker = PointingTracker()
+    stream = PipelineStream(per_frame_only_config(), pointing_tracker=tracker)
+    for raw, ctx in frames:
+        stream.push(raw, ctx)
+    stream.flush()
+    blind_solves.clear()
+
+    ctx = frames[0][1]
+    for minutes, state, age_s in ((10, "locked", 0.0), (20, "lost", 600.0)):
+        mjd = ctx.utc_mjd + minutes / 1440.0
+        wcs = tracker.predict(mjd)
+        assert wcs is not None
+        stars = catalog_stars_in_fov(wcs, _W, _H, mag_limit=11.5)
+        sky = generate_frame(
+            sensor=SENSOR_SMALL,
+            optics=VILTROX_85_F14_PRESET,
+            sky_mag_arcsec2=21.0,
+            satellites=[],
+            stars=StarSpec.from_catalog(wcs, stars) if state == "locked" else [],
+            rng=np.random.default_rng(minutes),
+        )
+        stream.push(sky.data, replace(ctx, utc_mjd=mjd))
+        status = tracker.status()
+        assert status.lock_state == state
+        assert status.age_s == pytest.approx(age_s, abs=1e-3)
+    assert not stream.flush() and not blind_solves

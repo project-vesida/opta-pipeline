@@ -1,4 +1,4 @@
-"""Fixed-mount pointing: propagation, re-centring, cloud, knock and first lock.
+"""Fixed-mount pointing: propagation, re-centring, cloud, knock, first lock, drift.
 
 Runs without opta-model: the detections are projected catalog stars plus centroid
 noise and false detections, on the 25 mm lens geometry (23.93 arcsec/px).
@@ -28,6 +28,7 @@ from opta_pipeline.detect import Detection
 from opta_pipeline.match import PointingHint
 from opta_pipeline.mount import (
     PointingTracker,
+    _Drift,
     _pixels_to_vectors,
     _sky_to_pixels,
     propagate_wcs,
@@ -73,6 +74,9 @@ def _max_error_arcsec(wcs: WCSSolution, truth: WCSSolution) -> float:
 # ---------------------------------------------------------------------------
 
 
+STATION = (46.95, 7.44)
+
+
 def _earth_fixed_grid(mjd: float, az: float, el: float) -> list[StarMatch]:
     """ICRS positions of pixels that are fixed in azimuth and elevation (ERFA)."""
     matches = []
@@ -86,7 +90,7 @@ def _earth_fixed_grid(mjd: float, az: float, el: float) -> list[StarMatch]:
                 math.radians(-lon),
                 math.radians(90.0 - alt),
                 *(2400000.5, mjd, 0.0),  # UTC, UT1 - UTC
-                *(math.radians(7.44), math.radians(46.95), 540.0),  # station
+                *(math.radians(STATION[1]), math.radians(STATION[0]), 540.0),
                 *(0.0, 0.0, 0.0, 0.0, 0.0, 0.6),  # no polar motion, no refraction
             )
             matches.append(
@@ -450,3 +454,118 @@ def test_solution_on_the_wrong_sky_is_not_locked(
     # The answer is the one without a tracker, but it is not used further.
     assert camera.solve(tracker, 0.0) is wrong
     assert tracker.lock_state == "unlocked" and tracker.predict(MJD0) is None
+
+
+# ---------------------------------------------------------------------------
+# Drift and status
+# ---------------------------------------------------------------------------
+
+
+def _night(creep_arcsec: float) -> _Drift:
+    """Eight hours of solutions, one in ten minutes, elevation rising steadily."""
+    drift: _Drift | None = None
+    for i in range(49):
+        mjd = MJD0 + i / 144.0
+        el = 45.0 + creep_arcsec * i / 48.0 / 3600.0
+        wcs = fit_wcs(_earth_fixed_grid(mjd, 170.0, el), (2160, 3840), 1e9)
+        axes = _Drift.measure(wcs, mjd)
+        drift = _Drift(axes, axes, mjd, mjd) if drift is None else drift.add(axes, mjd)
+    assert drift is not None
+    return drift
+
+
+def test_rigid_mount_does_not_drift_over_a_night() -> None:
+    """Truth from ERFA.  Without the aberration term this mount "drifts" 32 arcsec."""
+    assert _night(creep_arcsec=0.0).boresight_arcsec() < 1.0
+
+
+def test_creeping_mount_is_measured() -> None:
+    drift = _night(creep_arcsec=60.0)
+    assert drift.boresight_arcsec() == pytest.approx(60.0, abs=1.0)
+    az, el, roll = drift.local_angles(STATION)
+    # ERFA has the station on the ellipsoid and UT1 = UTC, as the tracker.
+    assert az == pytest.approx(170.0, abs=1.0 / 3600.0)
+    assert el == pytest.approx(45.0 + 60.0 / 3600.0, abs=1.0 / 3600.0)
+    # _wcs: +y is turned by 11 degrees; its x axis runs against the azimuth.
+    assert roll == pytest.approx(11.0, abs=0.01)
+
+
+def test_drift_is_averaged_and_uses_every_frame_once() -> None:
+    rng = np.random.default_rng(0)
+    axes = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    drift = _Drift(axes, axes, MJD0, MJD0)
+    noise = np.radians(5.0 / 3600.0)
+    for i in range(1, 3001):  # two minutes at 25 fps, 5 arcsec noise per axis
+        noisy = axes + rng.normal(0.0, noise, axes.shape)
+        drift = drift.add(noisy, MJD0 + i / 25.0 / 86400.0)
+    assert drift.boresight_arcsec() < 1.0
+    assert drift.add(axes + 1.0, MJD0 + 100.0 / 86400.0) is drift
+
+
+def test_status_follows_lock_cloud_and_knock(
+    locked: tuple[_Camera, PointingTracker],
+) -> None:
+    camera, sky_only = locked[0], PointingTracker()
+    assert sky_only.status().lock_state == "unlocked"
+    assert sky_only.status().drift_arcsec is None
+
+    tracker = PointingTracker(station=STATION)
+    for seconds in (0.0, 30.0, 60.0, 90.0):
+        camera.solve(tracker, seconds)
+    status = tracker.status()
+    assert status.lock_state == "locked" and status.age_s == 0.0
+    assert status.ra_deg == pytest.approx(camera.at(90.0).crval1, abs=1e-3)
+    assert status.drift_arcsec is not None and status.drift_arcsec < 2.0
+    assert not status.drift_flag and not status.accuracy_flag
+    assert None not in (status.az_deg, status.el_deg, status.roll_deg)
+
+    camera.solve(tracker, 100.0, [])
+    status = tracker.status()
+    assert status.lock_state == "lost" and status.age_s == pytest.approx(10.0)
+    assert status.ra_deg == pytest.approx(camera.at(100.0).crval1, abs=1e-3)
+
+    knocked = camera.knocked(4.0, 3.0)  # 5 px, 120 arcsec
+    for seconds in (110.0, 1000.0):
+        knocked.solve(tracker, seconds)
+    status = tracker.status()
+    assert status.lock_state == "locked" and status.drift_flag
+    assert status.drift_arcsec == pytest.approx(5.0 * SCALE, abs=3.0)
+
+
+@pytest.mark.parametrize("shape,seen", [((300, 400), 0.7), (HD, 0.45)])
+def test_drift_is_measured_in_haze(shape: tuple[int, int], seen: float) -> None:
+    """The mount jumps by 5 px while only a random share of the stars is seen."""
+    camera = _Camera(_wcs(shape), shape, _sky(10.0))
+    tracker = PointingTracker()
+    for seconds in (0.0, 20.0, 40.0, 60.0, 80.0):
+        camera.solve(tracker, seconds)
+    knocked = camera.knocked(4.0, 3.0)
+    for i in range(20):
+        seconds = 100.0 + 30.0 * i
+        found = knocked.detections(seconds, i)
+        kept = np.random.default_rng(i).random(len(found)) < seen
+        knocked.solve(tracker, seconds, [d for d, k in zip(found, kept) if k])
+        assert tracker.lock_state == "locked"
+    status = tracker.status()
+    assert status.drift_arcsec == pytest.approx(5.0 * SCALE, abs=3.0)
+    assert status.drift_flag
+
+
+def test_drift_reference_waits_for_enough_stars() -> None:
+    """A night that starts through cloud, with 6 stars for the first minute.
+
+    With a reference from those plate fits, this rigid mount "drifts" 15 arcsec.
+    """
+    camera = _Camera(_wcs(HD, barrel=0.005), HD, _sky(10.0, 4))
+    tracker = PointingTracker(station=STATION)
+    for seconds in (0.0, 30.0, 60.0):
+        found = camera.detections(seconds, 28 + int(seconds))
+        camera.solve(tracker, seconds, sorted(found, key=lambda d: -d.snr)[:6])
+    status = tracker.status()
+    assert status.lock_state == "locked" and status.ra_deg is not None
+    assert status.drift_arcsec is None and status.az_deg is None
+    for seconds in range(70, 1300, 60):
+        camera.solve(tracker, float(seconds))
+    status = tracker.status()
+    assert status.drift_arcsec is not None and status.drift_arcsec < 2.0
+    assert not status.drift_flag

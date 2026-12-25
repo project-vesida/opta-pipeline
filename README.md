@@ -78,6 +78,11 @@ tracklets = run_pipeline(frames, PipelineConfig.default(), pointing_tracker=trac
 `python examples/bench_fixed_mount.py --size 3840x2160` measures time and accuracy of both ways on your
 machine (needs `[synth]`).
 
+`tracker.status()` reports the state of the mount for monitoring: lock, age of the last solution, pointing,
+residual, and how far the mount has drifted on the Earth since the first minute. After the first lock every
+frame counts, with or without a streak. `drift_flag` is set above 10 arcsec. With
+`PointingTracker(station=(latitude, longitude))` it also gives azimuth, elevation and roll.
+
 Smoke test on synthetic frames (needs `[synth]`):
 
 ```bash

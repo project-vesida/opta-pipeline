@@ -19,6 +19,10 @@ When the pairs do not agree, the lock is lost and the caller falls back to the
 blind solve.  A blind solution is accepted as a new lock only after it has been
 checked against all detections (:meth:`PointingTracker.lock`).
 
+The tracker also watches the mount itself.  Seen from the Earth, the axis of a
+rigid camera does not move; what it does move is drift.
+:meth:`PointingTracker.status` reports it together with the state of the lock.
+
 The tracker is opt-in: pass one instance per camera as ``pointing_tracker`` to
 the entry points in :mod:`opta_pipeline.pipeline`.  It keeps state between calls
 and is not thread-safe.
@@ -50,6 +54,7 @@ from opta_pipeline.match import PointingHint
 
 __all__ = [
     "FrameStars",
+    "MountStatus",
     "PointingTracker",
     "propagate_wcs",
 ]
@@ -97,6 +102,13 @@ _CONE_REUSE_DEG = 0.5
 #: A hint closer to the predicted pointing than this share of its search radius
 #: finds the same stars, so a second blind solve from it is left out.
 _SAME_HINT_FRACTION = 0.1
+#: Averaging time of the drift estimate, and length of its reference.
+_DRIFT_TIME_CONSTANT_S = 60.0
+#: Fewest stars of the frame that starts the reference.  A plate fit on a handful
+#: of stars misses the frame centre by about the drift limit.
+_MIN_REFERENCE_STARS = 10
+#: Speed of light in au per day, for the annual aberration.
+_LIGHT_AU_PER_DAY = 173.1446
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +353,129 @@ class _Lock:
     completeness: float
 
 
+@dataclass(frozen=True)
+class _Drift:
+    """Slow estimate of the camera axes on the rotating Earth.
+
+    ``axes`` holds two unit vectors (rows): the boresight and the direction of
+    the +y pixel axis.  The reference is their mean over the first
+    ``_DRIFT_TIME_CONSTANT_S``; after that ``axes`` is an exponential mean.
+    """
+
+    axes: np.ndarray
+    reference: np.ndarray
+    first_mjd: float
+    last_mjd: float
+    n_frames: int = 1
+
+    @staticmethod
+    def measure(wcs: WCSSolution, mjd: float) -> np.ndarray:
+        """Camera axes of one solution, seen from the Earth.
+
+        The catalog direction is first moved by the annual aberration, up to 20
+        arcsec.  Without that a rigid mount would seem to drift by more than the
+        accuracy budget in one night.
+        """
+        basis = _tangent_basis(wcs.crval1, wcs.crval2)
+        up = np.array([wcs.cd1_2, wcs.cd2_2])
+        axes = np.stack([basis[2], up @ basis[:2] / np.linalg.norm(up)])
+        _, earth = erfa.epv00(_MJD_ZERO_JD, mjd + _TT_MINUS_UTC_S / _SECONDS_PER_DAY)
+        velocity = np.asarray(earth["v"]) / _LIGHT_AU_PER_DAY
+        axes = _normalised(axes + velocity)
+        return axes @ _earth_rotation(mjd).T
+
+    def add(self, axes: np.ndarray, mjd: float) -> _Drift:
+        """The estimate after one more frame.
+
+        A frame that is not newer than the last one is left out: ``run_pipeline``
+        solves the same frames once per detection path.
+        """
+        if mjd <= self.last_mjd:
+            return self
+        step_s = (mjd - self.last_mjd) * _SECONDS_PER_DAY
+        n = self.n_frames + 1
+        weight = max(1.0 / n, 1.0 - math.exp(-step_s / _DRIFT_TIME_CONSTANT_S))
+        mean = self.axes + weight * (axes - self.axes)
+        age_s = (mjd - self.first_mjd) * _SECONDS_PER_DAY
+        reference = mean if age_s <= _DRIFT_TIME_CONSTANT_S else self.reference
+        return _Drift(mean, reference, self.first_mjd, mjd, n)
+
+    def boresight_arcsec(self) -> float:
+        """Angle between the boresight now and that of the reference."""
+        now, then = _normalised(np.stack([self.axes[0], self.reference[0]]))
+        sine, cosine = np.linalg.norm(np.cross(now, then)), now @ then
+        return math.degrees(math.atan2(float(sine), float(cosine))) * 3600.0
+
+    def local_angles(self, station: tuple[float, float]) -> tuple[float, float, float]:
+        """Azimuth, elevation and roll in degrees at a (latitude, longitude)."""
+        latitude, longitude = station
+        local = _tangent_basis(longitude, latitude)  # east, north, up
+        (east, north, up), pixel_y = _normalised(self.axes) @ local.T
+        azimuth = math.degrees(math.atan2(east, north)) % 360.0
+        elevation = math.degrees(math.atan2(up, math.hypot(east, north)))
+        # In (east, north, up): the horizontal axis to the right of the boresight
+        # and the one that completes the frame towards the zenith.
+        right = np.array([north, -east, 0.0]) / math.hypot(east, north)
+        zenith = np.cross(right, [east, north, up])
+        roll = math.degrees(math.atan2(float(pixel_y @ right), float(pixel_y @ zenith)))
+        return azimuth, elevation, roll
+
+
+def _normalised(rows: np.ndarray) -> np.ndarray:
+    return rows / np.linalg.norm(rows, axis=1, keepdims=True)
+
+
+@dataclass(frozen=True)
+class MountStatus:
+    """State of a fixed mount for monitoring (:meth:`PointingTracker.status`).
+
+    Attributes
+    ----------
+    lock_state : str
+        See :attr:`PointingTracker.lock_state`.  Before the first lock all other
+        values are None or False.
+    age_s : float | None
+        Seconds since the last accepted solution, which also is the age of the
+        drift and of the orientation.
+    ra_deg, dec_deg : float | None
+        Where the frame centre points at the time of the status (J2000, relative
+        to the catalog places of the stars: annual aberration not corrected).
+    rms_arcsec : float | None
+        Residual RMS of the last accepted solution.
+    accuracy_flag : bool
+        Whether that solution exceeds the accuracy budget of the plate fit
+        (OpTA.NOD.ACC), see :class:`~opta_pipeline.astrometry.WCSSolution`.
+    drift_arcsec : float | None
+        Movement of the frame centre on the rotating Earth since the first minute
+        of the tracker, averaged over about a minute.  Every locked frame counts,
+        also one that shows only a part of its stars.  The minute starts with the
+        first solution on at least 10 stars; the value is None before and zero
+        during it.  A movement in that minute is partly hidden in the reference.
+    drift_flag : bool
+        Whether ``drift_arcsec`` is above the limit of the tracker.  It is a
+        message about the mount and does not mark tracklets: a re-centred frame
+        is accurate after the mount has moved.
+    az_deg, el_deg, roll_deg : float | None
+        Averaged orientation, only with a station position.  Azimuth from north
+        over east, geometric elevation (refraction not removed), roll from the
+        zenith direction to the +y pixel axis, positive towards larger azimuth.
+        UT1 is taken as UTC, which shifts the azimuth by up to 14 arcsec, the
+        same over a night.
+    """
+
+    lock_state: str
+    age_s: float | None = None
+    ra_deg: float | None = None
+    dec_deg: float | None = None
+    rms_arcsec: float | None = None
+    accuracy_flag: bool = False
+    drift_arcsec: float | None = None
+    drift_flag: bool = False
+    az_deg: float | None = None
+    el_deg: float | None = None
+    roll_deg: float | None = None
+
+
 Solution = tuple[WCSSolution, list[StarMatch]]
 
 
@@ -349,19 +484,70 @@ class PointingTracker:
 
     Pass one instance per camera as ``pointing_tracker`` to ``run_pipeline``,
     ``PipelineStream`` or the other entry points and keep it for the whole
-    night.  Frames may come in any order; times are taken from ``utc_mjd``.
+    night.  Times are taken from ``utc_mjd``.  The pointing takes frames in any
+    order; the drift counts only frames that are newer than all before.
+
+    Parameters
+    ----------
+    station : tuple[float, float] | None
+        Geodetic (latitude, longitude) in degrees, east positive.  Only used to
+        report azimuth, elevation and roll.
+    drift_limit_arcsec : float
+        Drift of the mount above which :attr:`MountStatus.drift_flag` is set.
+        Default: the 10 arcsec of OpTA.NOD.ACC.
 
     Attributes
     ----------
     lock_state : str
         ``"unlocked"`` before the first solution, ``"locked"`` when the last
-        frame was solved through the tracker, ``"lost"`` when it was not.
+        frame was solved through the tracker, ``"lost"`` when it was not.  Frames
+        without a streak count as well, but never start a blind solve: after a
+        lost lock, the next frame with a streak does.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        station: tuple[float, float] | None = None,
+        drift_limit_arcsec: float = 10.0,
+    ) -> None:
         self.lock_state: Literal["unlocked", "locked", "lost"] = "unlocked"
+        self._station = station
+        self._drift_limit_arcsec = drift_limit_arcsec
         self._lock: _Lock | None = None
+        self._drift: _Drift | None = None
+        self._last_frame_mjd: float | None = None
         self._cone: _Cone | None = None
+
+    def status(self, utc_mjd: float | None = None) -> MountStatus:
+        """State of the mount at ``utc_mjd`` (default: time of the last frame).
+
+        Pass the current time to see in ``age_s`` that frames have stopped coming.
+        """
+        if utc_mjd is None:
+            utc_mjd = self._last_frame_mjd
+        lock, drift = self._lock, self._drift
+        wcs = None if utc_mjd is None else self.predict(utc_mjd)
+        if utc_mjd is None or lock is None or wcs is None:
+            return MountStatus(self.lock_state)
+        drift_arcsec, angles = None, (None, None, None)
+        if drift is not None:
+            drift_arcsec = drift.boresight_arcsec()
+            if self._station is not None:
+                angles = drift.local_angles(self._station)
+        return MountStatus(
+            lock_state=self.lock_state,
+            age_s=(utc_mjd - lock.utc_mjd) * _SECONDS_PER_DAY,
+            ra_deg=wcs.crval1,
+            dec_deg=wcs.crval2,
+            rms_arcsec=wcs.rms_arcsec,
+            accuracy_flag=wcs.accuracy_flag,
+            drift_arcsec=drift_arcsec,
+            drift_flag=(drift_arcsec or 0.0) > self._drift_limit_arcsec,
+            az_deg=angles[0],
+            el_deg=angles[1],
+            roll_deg=angles[2],
+        )
 
     def predict(self, utc_mjd: float) -> WCSSolution | None:
         """Plate solution expected at ``utc_mjd``, or None before the first lock."""
@@ -399,6 +585,7 @@ class PointingTracker:
         Returns the plate solution and all catalog stars in the frame (for the
         star mask), or None when there is no lock or it does not hold.
         """
+        self._last_frame_mjd = frame.utc_mjd
         lock, predicted = self._lock, self.predict(frame.utc_mjd)
         if lock is None or predicted is None:
             return None
@@ -481,13 +668,22 @@ class PointingTracker:
         return self._accept(wcs, frame, len(star), len(star) / len(sky))
 
     def _accept(
-        self, wcs: WCSSolution, frame: FrameStars, pairs: int, completeness: float
+        self,
+        wcs: WCSSolution,
+        frame: FrameStars,
+        pairs: int,
+        completeness: float,
     ) -> Solution | None:
         """Store a solution and return it with the catalog stars in the frame."""
         if wcs.rms_arcsec > frame.max_residual_arcsec:
             return None
         self._lock = _Lock(wcs, frame.utc_mjd, pairs, completeness)
         self.lock_state = "locked"
+        mjd, axes = frame.utc_mjd, _Drift.measure(wcs, frame.utc_mjd)
+        if self._drift is not None:
+            self._drift = self._drift.add(axes, mjd)
+        elif wcs.n_stars >= _MIN_REFERENCE_STARS:
+            self._drift = _Drift(axes, axes, mjd, mjd)
         sky, xy = self._stars_in_frame(wcs, frame)
         return wcs, _star_matches(xy, sky)
 

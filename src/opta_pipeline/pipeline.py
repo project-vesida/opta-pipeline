@@ -567,16 +567,7 @@ def _solve_frame_wcs(
     frame: FrameStars | None = None
     hints = [ctx.pointing]
     if tracker is not None:
-        frame = FrameStars(
-            xy=FrameStars.positions(stars),
-            utc_mjd=ctx.utc_mjd,
-            shape=shape,
-            backend=backend,
-            mag_limit=ctx.pointing.mag_limit,
-            fit=lambda matches: _fit_wcs_for(matches, shape, config),
-            max_residual_arcsec=config.astrometry.max_residual_arcsec,
-            accuracy_budget_arcsec=_ACCURACY_BUDGET_ARCSEC,
-        )
+        frame = _frame_stars(stars, ctx.pointing, ctx.utc_mjd, config, shape, backend)
         solution = tracker.recentre(frame)
         if solution is not None:
             return solution
@@ -594,6 +585,27 @@ def _solve_frame_wcs(
     if wcs is None:
         return None, []
     return wcs, _project_in_frame(backend, wcs, shape, ctx.pointing.mag_limit)
+
+
+def _frame_stars(
+    stars: list[Detection],
+    pointing: PointingHint,
+    utc_mjd: float,
+    config: PipelineConfig,
+    shape: tuple[int, int],
+    backend: CatalogBackend,
+) -> FrameStars:
+    """The non-streak detections of a frame in the form the tracker takes."""
+    return FrameStars(
+        xy=FrameStars.positions(stars),
+        utc_mjd=utc_mjd,
+        shape=shape,
+        backend=backend,
+        mag_limit=pointing.mag_limit,
+        fit=lambda matches: _fit_wcs_for(matches, shape, config),
+        max_residual_arcsec=config.astrometry.max_residual_arcsec,
+        accuracy_budget_arcsec=_ACCURACY_BUDGET_ARCSEC,
+    )
 
 
 def _blind_solve(
@@ -708,6 +720,7 @@ def run_frame(
     pointing_tracker : PointingTracker | None
         State of a fixed mount.  With it, frames after the first are solved from
         the previous solution instead of blind; see :mod:`opta_pipeline.mount`.
+        A frame without a streak also updates it, without a blind solve.
 
     Returns
     -------
@@ -750,11 +763,16 @@ def run_frame(
         star_mask=star_mask,
     )
 
+    h, w = raw.shape
     streaks = [d for d in dets if d.is_streak]
     if not streaks:
+        # Nothing to measure, but the state of the mount stays up to date.
+        if pointing_tracker and ctx.pointing and not ctx.star_matches:
+            pointing_tracker.recentre(
+                _frame_stars(dets, ctx.pointing, ctx.utc_mjd, config, (h, w), backend)
+            )
         return None
 
-    h, w = raw.shape
     # Blind solve reuses the non-streak detections already in `dets`; the
     # legacy path ignores them and fits the supplied matches.
     wcs, _ = _solve_frame_wcs(dets, ctx, config, (h, w), backend, pointing_tracker)

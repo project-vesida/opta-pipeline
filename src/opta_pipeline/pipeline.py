@@ -60,6 +60,7 @@ from opta_pipeline.likelihood import (
     temporal_median_subtract,
 )
 from opta_pipeline.match import PointingHint, match_catalog
+from opta_pipeline.mount import FrameStars, PointingTracker
 from opta_pipeline.stack import StackResult
 from opta_pipeline.tracklet import FrameDetections, Tracklet, link_detections
 
@@ -530,10 +531,11 @@ def _solve_frame_wcs(
     config: PipelineConfig,
     shape: tuple[int, int],
     backend: CatalogBackend,
+    tracker: PointingTracker | None = None,
 ) -> tuple[WCSSolution | None, list[StarMatch]]:
     """Resolve a frame's WCS and the star positions to mask.
 
-    Two paths, chosen per frame:
+    Three paths, chosen per frame:
 
     * **Supplied matches** (legacy / external sidecar): fit directly from
       ``ctx.star_matches``.  The same matches are returned for masking.
@@ -541,6 +543,11 @@ def _solve_frame_wcs(
       non-streak detections against a catalog cone-search seeded by the
       pointing hint, fit the WCS, then project the full catalog through the
       *solved* WCS to get complete star positions for masking.
+    * **Fixed mount** (``tracker`` given, no matches): re-centre the solution of
+      an earlier frame.  Without a lock, blind-solve as above, first with the
+      hint moved to where the tracker expects the camera, and let the tracker
+      check the result.  A blind solution that does not pass the check is still
+      returned, as without a tracker, but not used for later frames.
 
     Returns ``(wcs, mask_matches)``; ``(None, [])`` if the frame cannot be
     solved (too few stars or no consistent cross-match) so the caller can skip
@@ -557,22 +564,53 @@ def _solve_frame_wcs(
         )
 
     stars = [d for d in star_detections if not d.is_streak]
+    frame: FrameStars | None = None
+    hints = [ctx.pointing]
+    if tracker is not None:
+        frame = FrameStars(
+            xy=FrameStars.positions(stars),
+            utc_mjd=ctx.utc_mjd,
+            shape=shape,
+            backend=backend,
+            mag_limit=ctx.pointing.mag_limit,
+            fit=lambda matches: _fit_wcs_for(matches, shape, config),
+            max_residual_arcsec=config.astrometry.max_residual_arcsec,
+            accuracy_budget_arcsec=_ACCURACY_BUDGET_ARCSEC,
+        )
+        solution = tracker.recentre(frame)
+        if solution is not None:
+            return solution
+        hints = tracker.hints(ctx.pointing, ctx.utc_mjd)
     if len(stars) < 3:
         return None, []
 
-    catalog = backend.cone_search(
-        ctx.pointing.ra_deg,
-        ctx.pointing.dec_deg,
-        ctx.pointing.radius_deg,
-        mag_limit=ctx.pointing.mag_limit,
-    )
-    matches = match_catalog(stars, catalog, ctx.pointing, frame_shape=shape)
-    if len(matches) < 3:
+    wcs = None
+    for hint in hints:
+        wcs = _blind_solve(stars, hint, config, shape, backend)
+        if tracker is not None and frame is not None and wcs is not None:
+            solution = tracker.lock(wcs, frame)
+            if solution is not None:
+                return solution
+    if wcs is None:
         return None, []
+    return wcs, _project_in_frame(backend, wcs, shape, ctx.pointing.mag_limit)
 
-    wcs = _fit_wcs_for(matches, shape, config)
-    mask_matches = _project_in_frame(backend, wcs, shape, ctx.pointing.mag_limit)
-    return wcs, mask_matches
+
+def _blind_solve(
+    stars: list[Detection],
+    hint: PointingHint,
+    config: PipelineConfig,
+    shape: tuple[int, int],
+    backend: CatalogBackend,
+) -> WCSSolution | None:
+    """Triangle match around ``hint`` and plate fit; None without a match."""
+    catalog = backend.cone_search(
+        hint.ra_deg, hint.dec_deg, hint.radius_deg, mag_limit=hint.mag_limit
+    )
+    matches = match_catalog(stars, catalog, hint, frame_shape=shape)
+    if len(matches) < 3:
+        return None
+    return _fit_wcs_for(matches, shape, config)
 
 
 def _calibrate_batch(
@@ -646,6 +684,7 @@ def run_frame(
     config: PipelineConfig | None = None,
     *,
     catalog_backend: CatalogBackend | None = None,
+    pointing_tracker: PointingTracker | None = None,
 ) -> FrameDetections | None:
     """Process one raw frame through the full detection chain.
 
@@ -666,6 +705,9 @@ def run_frame(
     catalog_backend : CatalogBackend | None
         Reference catalog for the blind solve.  Defaults to the procedural
         catalog; pass a ``GaiaDR3Catalog`` for production (I-03).
+    pointing_tracker : PointingTracker | None
+        State of a fixed mount.  With it, frames after the first are solved from
+        the previous solution instead of blind; see :mod:`opta_pipeline.mount`.
 
     Returns
     -------
@@ -715,7 +757,7 @@ def run_frame(
     h, w = raw.shape
     # Blind solve reuses the non-streak detections already in `dets`; the
     # legacy path ignores them and fits the supplied matches.
-    wcs, _ = _solve_frame_wcs(dets, ctx, config, (h, w), backend)
+    wcs, _ = _solve_frame_wcs(dets, ctx, config, (h, w), backend, pointing_tracker)
     if wcs is None:
         return None
 
@@ -1027,6 +1069,7 @@ def run_track_and_stack(
     config: PipelineConfig | None = None,
     *,
     catalog_backend: CatalogBackend | None = None,
+    pointing_tracker: PointingTracker | None = None,
     velocity_prior: VelocityPrior | None = None,
 ) -> StackedPipelineResult:
     """Run blind track-before-detect over a frame sequence.
@@ -1055,6 +1098,10 @@ def run_track_and_stack(
 
     ``catalog_backend`` selects the reference catalog for the per-frame blind
     solve (procedural by default; a ``GaiaDR3Catalog`` in production — I-03).
+
+    ``pointing_tracker`` carries the pointing of a fixed mount from frame to
+    frame, so that only the first frame needs a blind solve
+    (:mod:`opta_pipeline.mount`).
 
     ``velocity_prior`` supplies an ephemeris-predicted velocity *vector*: the
     search is then a small box centred on it (``from_prior``) instead of the
@@ -1102,7 +1149,9 @@ def run_track_and_stack(
                 max_pixels=config.detection.max_streak_pixels,
                 elongation_threshold=config.detection.elongation_threshold,
                     )
-        wcs, mm = _solve_frame_wcs(star_dets, item.ctx, config, shape, backend)
+        wcs, mm = _solve_frame_wcs(
+            star_dets, item.ctx, config, shape, backend, pointing_tracker
+        )
         # OpTA.NOD.ACC accuracy_flag consumption: with skip_flagged_frames a
         # flagged frame is treated like an unsolved one for *astrometry*
         # (its forced-photometry points are not emitted).  Its star matches
@@ -1521,6 +1570,7 @@ def run_windowed_track_and_stack(
     config: PipelineConfig | None = None,
     *,
     catalog_backend: CatalogBackend | None = None,
+    pointing_tracker: PointingTracker | None = None,
     velocity_prior: VelocityPrior | None = None,
 ) -> WindowedStackResult:
     """Track-and-stack a long pass by splitting it into locally-linear windows.
@@ -1600,6 +1650,7 @@ def run_windowed_track_and_stack(
             frame_list[s:e],
             config=config,
             catalog_backend=catalog_backend,
+            pointing_tracker=pointing_tracker,
             velocity_prior=velocity_prior,
         )
         window_results.append(res)
@@ -1673,6 +1724,7 @@ def run_pipeline(
     config: PipelineConfig | None = None,
     *,
     catalog_backend: CatalogBackend | None = None,
+    pointing_tracker: PointingTracker | None = None,
 ) -> list[Tracklet]:
     """Batch-process a sequence of frames and return quality-controlled tracklets.
 
@@ -1700,6 +1752,9 @@ def run_pipeline(
     catalog_backend : CatalogBackend | None
         Reference catalog for the blind solve (procedural by default; Gaia DR3
         in production — I-03).  Forwarded to both paths.
+    pointing_tracker : PointingTracker | None
+        State of a fixed mount (:mod:`opta_pipeline.mount`), forwarded to both
+        paths.  Pass the same instance to every call of a night.
 
     Returns
     -------
@@ -1727,6 +1782,7 @@ def run_pipeline(
                         item[1],
                         config=config,
                         catalog_backend=catalog_backend,
+                        pointing_tracker=pointing_tracker,
                     ),
                     frame_list,
                 )
@@ -1735,7 +1791,13 @@ def run_pipeline(
     else:
         frame_dets = []
         for raw, ctx in frame_list:
-            fd = run_frame(raw, ctx, config=config, catalog_backend=catalog_backend)
+            fd = run_frame(
+                raw,
+                ctx,
+                config=config,
+                catalog_backend=catalog_backend,
+                pointing_tracker=pointing_tracker,
+            )
             if fd is not None:
                 frame_dets.append(fd)
 
@@ -1744,7 +1806,10 @@ def run_pipeline(
         return tracklets
 
     stacked = run_track_and_stack(
-        frame_list, config=config, catalog_backend=catalog_backend
+        frame_list,
+        config=config,
+        catalog_backend=catalog_backend,
+        pointing_tracker=pointing_tracker,
     )
     return _merge_detection_paths(
         tracklets,
@@ -1770,6 +1835,9 @@ class PipelineStream:
         for raw, ctx in frame_source:
             stream.push(raw, ctx)
         tracklets = stream.flush()
+
+    For a fixed mount pass a ``pointing_tracker`` (:mod:`opta_pipeline.mount`);
+    it outlives the stream, so hand the same one to the next pass.
     """
 
     def __init__(
@@ -1777,10 +1845,12 @@ class PipelineStream:
         config: PipelineConfig | None = None,
         *,
         catalog_backend: CatalogBackend | None = None,
+        pointing_tracker: PointingTracker | None = None,
     ) -> None:
         """Load defaults and initialise empty per-pass detection buffers."""
         self._config = config if config is not None else PipelineConfig.default()
         self._catalog_backend = catalog_backend
+        self._pointing_tracker = pointing_tracker
         self._frame_dets: list[FrameDetections] = []
         self._frames: list[tuple[np.ndarray, FrameContext]] = []
 
@@ -1788,7 +1858,11 @@ class PipelineStream:
         """Accumulate one frame's detections.  Returns an empty list."""
         self._frames.append((raw, ctx))
         fd = run_frame(
-            raw, ctx, config=self._config, catalog_backend=self._catalog_backend
+            raw,
+            ctx,
+            config=self._config,
+            catalog_backend=self._catalog_backend,
+            pointing_tracker=self._pointing_tracker,
         )
         if fd is not None:
             self._frame_dets.append(fd)
@@ -1816,6 +1890,7 @@ class PipelineStream:
                 self._frames,
                 config=self._config,
                 catalog_backend=self._catalog_backend,
+                pointing_tracker=self._pointing_tracker,
             )
             result = _merge_detection_paths(
                 result,

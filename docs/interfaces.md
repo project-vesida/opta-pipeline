@@ -19,8 +19,15 @@ is the normative check; `load_frame` applies it.
 | `TEMP` | Sensor temperature, degrees Celsius |
 
 Timing is the contract's hard part. The pipeline treats `DATE-OBS` as truth; the node is responsible for
-stamping it from a GNSS-disciplined clock (interface I-05 in SYSTEMS.md). Rolling-shutter readout is
-corrected inside the pipeline from `rolling_shutter.row_readout_us` in the config.
+stamping it from a GNSS-disciplined clock (interface I-05 in SYSTEMS.md).
+
+`DATE-OBS` is the middle of the exposure. The FITS standard assumes the start of the observation unless the
+keyword's comment says otherwise, so a camera that writes the start needs `EXPTIME / 2` added before its
+frames enter the pipeline. `load_frame` does not check or correct this.
+
+With a rolling shutter, `DATE-OBS` is the mid-exposure time of row `rolling_shutter.reference_row` (of the
+centre row if that row is outside the frame). The stacked search corrects the readout delay of the other
+rows from `rolling_shutter.row_readout_us`; the per-frame path does not.
 
 `opta_pipeline.ingest_video` turns a camera video or a PNG sequence into I-01 FITS for cameras that
 cannot write FITS directly. It needs `ffmpeg` and `ffprobe` on the PATH.

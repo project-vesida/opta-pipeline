@@ -246,7 +246,7 @@ def make_synthetic_pass(
     observer : Observer
         Ground-observer location (lat/lon/elevation).
     t_start_mjd : float
-        UTC start time for the first frame (Modified Julian Date).
+        UTC mid-exposure time of the first frame (Modified Julian Date).
     n_frames : int
         Number of frames to generate.
     sensor : SensorConfig

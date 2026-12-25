@@ -117,7 +117,9 @@ def frames_to_fits(
     frames_dir, raw_dir : path
         Input image-frame directory and output FITS directory (created if absent).
     start_mjd : float
-        UTC Modified Julian Date of the first frame's start of exposure.
+        UTC Modified Julian Date of the middle of the first frame's exposure
+        (written to ``DATE-OBS`` unchanged).  If only the start of exposure is
+        known, add ``exptime_s / 2 / 86400``.
     fps : float
         Capture frame rate (Hz); sets both cadence and the default exposure.
     node_id, instrume : str

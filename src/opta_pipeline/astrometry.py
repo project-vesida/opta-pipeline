@@ -357,7 +357,7 @@ def fit_wcs(
     if len(matches) < 3:
         raise ValueError("At least 3 star matches required for WCS fit")
 
-    # Reference pixel: frame center (FITS 0-indexed)
+    # Reference pixel: frame center (0-indexed pixels)
     if frame_shape is not None:
         h, w = frame_shape
         crpix1 = w / 2.0

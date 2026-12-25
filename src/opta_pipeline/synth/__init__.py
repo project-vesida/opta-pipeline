@@ -557,7 +557,7 @@ def generate_frame(
         Sensor gain in electrons/ADU (default 1.0 = unity gain).  Ignored on
         the realistic path, which uses ``detector.gain_e_adu``.
     date_obs : str | None
-        ISO 8601 UTC observation timestamp.  Defaults to J2000 epoch.
+        ISO 8601 UTC mid-exposure time.  Defaults to 2000-01-01T00:00:00.
     node_id : str
         Node identifier for FITS header.
     sensor_temp_c : float

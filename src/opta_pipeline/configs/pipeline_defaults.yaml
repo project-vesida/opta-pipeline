@@ -77,7 +77,7 @@ astrometry:
 rolling_shutter:
   enabled: true
   row_readout_us: 37.0         # microseconds per row (IMX585, 1920×1080 ROI, 25fps)
-  reference_row: 540           # row 540 = frame center (zero timing offset)
+  reference_row: 540           # DATE-OBS is the mid-exposure time of this row (540 = center of the 1080-row ROI)
 
 # ── Tracklet formation (tracklet module) ─────────────────────────────────────
 tracklet:

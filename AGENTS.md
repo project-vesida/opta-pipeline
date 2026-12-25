@@ -20,6 +20,7 @@ Read this before working in `opta-pipeline`. Humans: `README.md` covers install 
 | `detect.py` | Source extraction, centroiding, streak classification |
 | `astrometry.py` | WCS fit (TAN + SIP), blind solve entry points |
 | `catalog.py`, `procedural_catalog.py`, `match.py` | Reference-catalog backends (procedural default, Gaia DR3 extract) and star matching |
+| `mount.py` | `PointingTracker` for fixed mounts: propagate the last WCS by the rotation of the Earth, re-centre on the stars, blind solve as fallback; drift and lock state through `status()`; opt-in through `pointing_tracker=` |
 | `stack.py`, `likelihood.py`, `coarse_fine.py` | Shift-and-add reference, ψ/φ matched-filter track-and-stack, blind coarse-to-fine velocity search |
 | `tracklet.py` | Hungarian linking, linear-motion QC, I-02 records |
 | `tdm.py` | CCSDS TDM 503.0-B-2 export |

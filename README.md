@@ -16,7 +16,7 @@ frames (I-01 FITS) → calibrate → detect / track-and-stack → astrometry →
 - **Tracklets**: Hungarian frame-to-frame linking with linear-motion quality control.
 - **Export**: I-02 JSON records and CCSDS Tracking Data Messages.
 
-The runtime depends only on numpy, scipy, astropy, pandas, matplotlib and PyYAML. The physics model
+The runtime depends only on numpy, scipy, astropy (with pyerfa), pandas, matplotlib and PyYAML. The physics model
 behind the synthetic-frame renderer lives in [opta-model](https://github.com/project-vesida/opta-model)
 and is an optional extra.
 
@@ -63,6 +63,25 @@ for i, (header, electrons, path) in enumerate(load_fits_sequence("frames/")):
 tracklets = run_pipeline(frames, PipelineConfig.default())
 write_tdm(tracklets, "night.tdm", originator="VESIDA", participant_1=header.node_id)
 ```
+
+On a fixed mount, pass a `PointingTracker`. The first frame is solved blind; the frames after it are
+predicted from the rotation of the Earth and re-centred on their stars, with the blind solve as the
+fallback when the lock is lost. Keep one tracker per camera for the whole night:
+
+```python
+from opta_pipeline.mount import PointingTracker
+
+tracker = PointingTracker()
+tracklets = run_pipeline(frames, PipelineConfig.default(), pointing_tracker=tracker)
+```
+
+`python examples/bench_fixed_mount.py --size 3840x2160` measures time and accuracy of both ways on your
+machine (needs `[synth]`).
+
+`tracker.status()` reports the state of the mount for monitoring: lock, age of the last solution, pointing,
+residual, and how far the mount has drifted on the Earth since the first minute. After the first lock every
+frame counts, with or without a streak. `drift_flag` is set above 10 arcsec. With
+`PointingTracker(station=(latitude, longitude))` it also gives azimuth, elevation and roll.
 
 Smoke test on synthetic frames (needs `[synth]`):
 

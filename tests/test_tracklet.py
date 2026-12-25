@@ -15,18 +15,22 @@ Validates:
   - Crossing tracks: the motion-model cost keeps crossing tracks on their
     own partners (no swap), incl. with a dropped frame at the crossing and
     across the RA 0/360 branch cut; co-moving close pairs stay separate
+  - Duplicate check: a part of an arc is recognised at any declination
 """
 
 from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from opta_pipeline.astrometry import AstrometricDetection
+from opta_pipeline.config import PipelineConfig
 from opta_pipeline.detect import Detection
+from opta_pipeline.pipeline import _dedup_cross_window
 from opta_pipeline.tracklet import (
     FrameDetections,
     Tracklet,
@@ -355,6 +359,48 @@ class TestGreatCircleMotion:
             for i, f in enumerate(frames)
         ]
         assert link_detections(bent, max_rms_arcsec=15.0) == []
+
+    def test_frames_with_one_shared_time_do_not_raise(self) -> None:
+        """Two frames stamped alike give no rate, and the run goes on."""
+        frames = _straight_line_frames(n_frames=10)
+        frames[1] = replace(frames[1], utc_mjd=frames[0].utc_mjd)
+        tracklets = link_detections(frames, max_rms_arcsec=15.0)
+        assert [len(t.points) for t in tracklets] == [10]
+
+
+class TestDuplicateArcs:
+    """One object seen over different time spans is one object at any declination.
+
+    The duplicate check used to compare the two fits in a flat RA/Dec plane,
+    where the longer arc is curved: at Dec 60 a 5 s arc and its first half
+    disagreed by more than the 30 arcsec radius and both were reported.  The
+    QC limit is opened here so that only the duplicate check decides.
+    """
+
+    _RADIUS = PipelineConfig.default().stacking.dedup_radius_arcsec
+
+    @staticmethod
+    def _arc(dec0: float, part: slice) -> Tracklet:
+        frames = _straight_line_frames(
+            n_frames=125, dec0=dec0, ra_rate_arcsec_s=1800.0, dec_rate_arcsec_s=0.0
+        )[part]
+        (tracklet,) = link_detections(frames, max_rms_arcsec=1000.0)
+        assert len(tracklet.points) == len(frames)
+        return tracklet
+
+    @pytest.mark.parametrize("part", [slice(0, 62), slice(63, 125)])
+    @pytest.mark.parametrize("dec0", [0.0, 60.0, 75.0, -60.0])
+    def test_part_of_an_arc_is_a_duplicate(self, dec0: float, part: slice) -> None:
+        full = self._arc(dec0, slice(0, 125))
+        kept = _dedup_cross_window([full, self._arc(dec0, part)], [0, 1], self._RADIUS)
+        assert kept == [full]
+
+    @pytest.mark.parametrize("dec0", [0.0, 60.0, 75.0])
+    def test_neighbour_60_arcsec_away_is_kept(self, dec0: float) -> None:
+        full = self._arc(dec0, slice(0, 125))
+        neighbour = self._arc(dec0 + 60.0 / 3600.0, slice(0, 62))
+        kept = _dedup_cross_window([full, neighbour], [0, 1], self._RADIUS)
+        assert kept == [full, neighbour]
 
 
 # ---------------------------------------------------------------------------

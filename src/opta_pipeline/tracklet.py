@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -227,6 +228,15 @@ def _project_to_centre(
     return x * scale * to_arcsec, y * scale * to_arcsec, centre, east, north
 
 
+def _line_fit(dt: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+    """Least-squares line y = slope * dt + offset; slope 0 if all times are equal."""
+    mean_dt = float(dt.mean())
+    c = dt - mean_dt
+    var = float(c @ c)
+    slope = float(c @ y) / var if var > 0.0 else 0.0
+    return slope, float(y.mean()) - slope * mean_dt
+
+
 def _linear_fit_rms(
     points: list[TrackletPoint],
 ) -> tuple[float, float, float]:
@@ -243,12 +253,36 @@ def _linear_fit_rms(
     x, y, _centre, _east, _north = _project_to_centre(
         np.array([p.ra_deg for p in points]), np.array([p.dec_deg for p in points])
     )
-    p_x = np.polyfit(dt, x, 1)
-    p_y = np.polyfit(dt, y, 1)
-    res_x = x - np.polyval(p_x, dt)
-    res_y = y - np.polyval(p_y, dt)
-    rms = float(np.sqrt(np.mean(res_x**2 + res_y**2)))
-    return rms, float(p_x[0]), float(p_y[0])
+    (vx, x0), (vy, y0) = _line_fit(dt, x), _line_fit(dt, y)
+    rms = float(np.sqrt(np.mean((x - x0 - vx * dt) ** 2 + (y - y0 - vy * dt) ** 2)))
+    return rms, vx, vy
+
+
+def _track_directions(
+    points: Sequence[TrackletPoint], times_s: np.ndarray
+) -> np.ndarray:
+    """Unit vectors, shape (n, 3), of the fitted track at `times_s` (seconds).
+
+    Fits constant-rate motion in the projection of `_project_to_centre` over
+    the points and evaluates it at every requested time.  Requires >= 2
+    points (an exact interpolation at 2 points, a least-squares fit beyond).
+    """
+    t = np.asarray([p.utc_mjd * 86400.0 for p in points])  # seconds
+    t0 = float(np.mean(t))  # midpoint offset for numerical stability
+    x, y, centre, east, north = _project_to_centre(
+        np.asarray([p.ra_deg for p in points]), np.asarray([p.dec_deg for p in points])
+    )
+    dt = np.asarray(times_s, dtype=np.float64) - t0
+    to_rad = math.radians(1.0 / 3600.0)
+    (vx, x0), (vy, y0) = _line_fit(t - t0, x), _line_fit(t - t0, y)
+    px, py = (x0 + vx * dt) * to_rad, (y0 + vy * dt) * to_rad
+    r = np.hypot(px, py)
+    sinc = np.sinc(r / math.pi)  # sin(r) / r, 1 at r = 0
+    return (
+        np.cos(r)[:, None] * centre
+        + (sinc * px)[:, None] * east
+        + (sinc * py)[:, None] * north
+    )
 
 
 def _predict_position(
@@ -256,24 +290,9 @@ def _predict_position(
 ) -> tuple[float, float]:
     """Predict (ra_deg, dec_deg) at time `t_s` (seconds) by great-circle motion.
 
-    Fits constant-rate motion in the projection of `_project_to_centre` over
-    the tracklet's points and extrapolates to `t_s`, so the prediction covers
-    the actual elapsed time since the last observation (including skipped
-    frames).  The returned RA is in [0, 360).  Requires >= 2 points (an exact
-    interpolation at 2 points, a least-squares fit beyond).
+    One epoch of `_track_directions`; the returned RA is in [0, 360).
     """
-    t = np.asarray([p.utc_mjd * 86400.0 for p in points])  # seconds
-    t0 = float(np.mean(t))  # midpoint offset for numerical stability
-    x, y, centre, east, north = _project_to_centre(
-        np.asarray([p.ra_deg for p in points]), np.asarray([p.dec_deg for p in points])
-    )
-    dt = t_s - t0
-    to_rad = math.radians(1.0 / 3600.0)
-    px = float(np.polyval(np.polyfit(t - t0, x, 1), dt)) * to_rad
-    py = float(np.polyval(np.polyfit(t - t0, y, 1), dt)) * to_rad
-    r = math.hypot(px, py)
-    sinc = math.sin(r) / r if r > 0.0 else 1.0
-    v = math.cos(r) * centre + sinc * (px * east + py * north)
+    v = _track_directions(points, np.array([t_s]))[0]
     ra = math.degrees(math.atan2(v[1], v[0])) % 360.0
     return ra, math.degrees(math.atan2(v[2], math.hypot(v[0], v[1])))
 

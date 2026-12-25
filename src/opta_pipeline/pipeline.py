@@ -42,10 +42,7 @@ from opta_pipeline.astrometry import (
 )
 from opta_pipeline.calibrate import calibrate_frame, estimate_background
 from opta_pipeline.catalog import CatalogBackend, ProceduralCatalog
-from opta_pipeline.coarse_fine import (
-    TrackCandidate,
-    blind_coarse_fine_search,
-)
+from opta_pipeline.coarse_fine import blind_coarse_fine_search
 from opta_pipeline.config import PipelineConfig
 from opta_pipeline.detect import Detection, detect_sources
 from opta_pipeline.likelihood import (
@@ -61,7 +58,12 @@ from opta_pipeline.likelihood import (
 )
 from opta_pipeline.match import PointingHint, match_catalog
 from opta_pipeline.stack import StackResult
-from opta_pipeline.tracklet import FrameDetections, Tracklet, link_detections
+from opta_pipeline.tracklet import (
+    FrameDetections,
+    Tracklet,
+    _track_directions,
+    link_detections,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1398,46 +1400,12 @@ def _infer_fps(
     return config.stacking.fallback_fps
 
 
-def _sky_track_candidate(
-    t: Tracklet, t0_s: float, ra0_deg: float, cos_dec: float
-) -> TrackCandidate:
-    """Project a tracklet's linear sky fit into a flat arcsec plane at ``t0_s``.
-
-    Coordinates are (ΔRA·cosδ, ΔDec) in arcsec about ``ra0_deg`` (RA wrapped
-    the short way round), velocities the tracklet's fitted rates (arcsec/s,
-    already RA·cosδ-projected).  The linear fit passes through the points'
-    mean, so the state at ``t0_s`` is the mean position propagated by the
-    fitted rate.  Packed as a :class:`~opta_pipeline.coarse_fine.TrackCandidate`
-    (a plain linear-state container; the score fields are unused here) so
-    :func:`_cross_window_duplicate` can compare two tracklets' predicted
-    states over their shared time span.
-    """
-    times = np.array([p.utc_mjd * _SECONDS_PER_DAY for p in t.points])
-    x = np.array(
-        [
-            ((p.ra_deg - ra0_deg + 180.0) % 360.0 - 180.0) * cos_dec * 3600.0
-            for p in t.points
-        ]
-    )
-    y = np.array([p.dec_deg * 3600.0 for p in t.points])
-    t_mean = float(np.mean(times))
-    return TrackCandidate(
-        x_px=float(np.mean(x)) + t.ra_rate_arcsec_s * (t0_s - t_mean),
-        y_px=float(np.mean(y)) + t.dec_rate_arcsec_s * (t0_s - t_mean),
-        vx_px_s=t.ra_rate_arcsec_s,
-        vy_px_s=t.dec_rate_arcsec_s,
-        snr=0.0,
-        flux_e=0.0,
-        seed_snr=0.0,
-    )
-
-
 def _cross_window_duplicate(
     a: Tracklet, b: Tracklet, gate_arcsec: float
 ) -> bool:
     """True iff two window-tracklets describe the same object.
 
-    Both tracklets' fitted linear sky tracks are evaluated at the epochs of
+    Both tracklets' fitted great-circle tracks are evaluated at the epochs of
     their points inside the *temporal intersection* of the two arcs (the
     stacking-window overlap — the only span where both windows measured the
     same frames); they are duplicates only when the tracks stay within
@@ -1465,15 +1433,15 @@ def _cross_window_duplicate(
     )
     if eval_times.size == 0:
         return False
-    ra0 = a.points[0].ra_deg
-    decs = [p.dec_deg for p in (*a.points, *b.points)]
-    cos_dec = math.cos(math.radians(float(np.mean(decs))))
-    ca = _sky_track_candidate(a, lo, ra0, cos_dec)
-    cb = _sky_track_candidate(b, lo, ra0, cos_dec)
-    rel_t = eval_times - lo
-    dx = (ca.x_px - cb.x_px) + (ca.vx_px_s - cb.vx_px_s) * rel_t
-    dy = (ca.y_px - cb.y_px) + (ca.vy_px_s - cb.vy_px_s) * rel_t
-    return bool(np.max(np.hypot(dx, dy)) < gate_arcsec)
+    # Compared on the sphere: in a flat RA/Dec plane a great circle is curved,
+    # so arcs of different length from one object would disagree.
+    chord = np.linalg.norm(
+        _track_directions(a.points, eval_times)
+        - _track_directions(b.points, eval_times),
+        axis=1,
+    )
+    sep_arcsec = np.degrees(2.0 * np.arcsin(np.minimum(chord / 2.0, 1.0))) * 3600.0
+    return bool(np.max(sep_arcsec) < gate_arcsec)
 
 
 def _dedup_cross_window(

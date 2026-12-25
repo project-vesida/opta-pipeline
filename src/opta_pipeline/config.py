@@ -28,6 +28,8 @@ from typing import Any
 
 import yaml
 
+from opta_pipeline.lens import LensCalibration
+
 DEFAULTS_PATH: Path = Path(
     str(files("opta_pipeline") / "configs" / "pipeline_defaults.yaml")
 )
@@ -240,6 +242,16 @@ class AstrometryConfig:
     # detection (stacking runs in pixel space) is unaffected either way.
     skip_flagged_frames: bool = False
     sip_2d_cubic: bool = False
+    # Distortion measured before (opta_pipeline.lens), applied instead of
+    # fitting it in every frame.  None = fit per frame.  In the YAML file this
+    # is the path of the saved calibration, relative to the YAML file.
+    lens_calibration: LensCalibration | None = None
+
+    def __post_init__(self) -> None:
+        if self.lens_calibration is not None and not self.sip_distortion:
+            raise ValueError(
+                "astrometry.lens_calibration needs astrometry.sip_distortion: true"
+            )
 
 
 @dataclass(frozen=True)
@@ -413,7 +425,7 @@ class PipelineConfig:
         """
         with open(path or DEFAULTS_PATH, encoding="utf-8") as fh:
             raw: dict[str, Any] = yaml.safe_load(fh)
-        return cls._from_dict(raw)
+        return cls._from_dict(raw, base_dir=Path(path or DEFAULTS_PATH).parent)
 
     @classmethod
     def default(cls) -> PipelineConfig:
@@ -421,13 +433,19 @@ class PipelineConfig:
         return cls.from_yaml()
 
     @classmethod
-    def _from_dict(cls, d: dict[str, Any]) -> PipelineConfig:
-        """Coerce YAML section dictionaries into frozen config objects."""
+    def _from_dict(
+        cls, d: dict[str, Any], base_dir: Path = Path()
+    ) -> PipelineConfig:
+        """Coerce YAML section dictionaries into frozen config objects.
+
+        Relative file paths in the config start at *base_dir*.
+        """
         cal = d["calibration"]
         det = d["detection"]
         ast = d["astrometry"]
         rs = d["rolling_shutter"]
         trk = d["tracklet"]
+        lens_path = ast.get("lens_calibration")
         stk = d["stacking"]
         hw = d.get("hardware") or {}
         profile = str(hw.get("profile", DEFAULT_HARDWARE_PROFILE))
@@ -469,6 +487,9 @@ class PipelineConfig:
                 sip_distortion=bool(ast.get("sip_distortion", True)),
                 skip_flagged_frames=bool(ast.get("skip_flagged_frames", False)),
                 sip_2d_cubic=bool(ast.get("sip_2d_cubic", False)),
+                lens_calibration=(
+                    LensCalibration.load(base_dir / lens_path) if lens_path else None
+                ),
             ),
             rolling_shutter=RollingShutterConfig(
                 enabled=bool(rs["enabled"]),

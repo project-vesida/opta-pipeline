@@ -39,6 +39,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, TypeVar
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -46,7 +47,12 @@ from scipy.stats import f as f_distribution
 
 from opta_pipeline.detect import Detection
 
+if TYPE_CHECKING:  # lens.py imports this module
+    from opta_pipeline.lens import LensCalibration
+
 logger = logging.getLogger(__name__)
+
+_Pixels = TypeVar("_Pixels", float, np.ndarray)
 
 __all__ = [
     "StarMatch",
@@ -125,8 +131,9 @@ class WCSSolution:
         :func:`fit_wcs_sip`; the radial form mirrors the dominant term of a
         FITS-SIP / Brown–Conrady distortion (T-11).
     sip_cx, sip_cy : float
-        Distortion centre in pixels (the CRPIX/frame centre for a centred
-        prime).  Unused when ``sip_a1 == sip_a2 == 0``.
+        Distortion centre in pixels: the CRPIX/frame centre, or the measured
+        optical centre of a kept lens calibration.  Unused when
+        ``sip_a1 == sip_a2 == 0``.
     sip_rhalf : float
         Half-diagonal radius (px) normalising the SIP polynomial.  Defaults
         to 1.0; only meaningful with non-zero coefficients.
@@ -234,6 +241,12 @@ _LINEAR_PERFECT_RMS_ARCSEC = 1e-6
 # least this many stars in it.
 _EDGE_ANNULUS_RN = 0.7
 _MIN_ANNULUS_STARS = 8
+
+# Fewest fitted stars at which residuals say anything about the solution: 8 to
+# fit distortion at all, and 8 for the linear fit with a kept lens calibration.
+# Three stars fit the six linear parameters exactly, so the accuracy
+# self-check would pass whatever the error is.
+_MIN_SIP_STARS = 8
 
 # Minimum matched stars before trying the 20-parameter 2-D cubic SIP model
 # (leaves 2·n − 20 ≥ 28 residual degrees of freedom).
@@ -569,6 +582,42 @@ def _check_accuracy(
     return replace(wcs, accuracy_flag=True)
 
 
+def _fit_wcs_with_lens(
+    matches: list[StarMatch],
+    frame_shape: tuple[int, int],
+    max_residual_arcsec: float,
+    accuracy_budget_arcsec: float,
+    lens: LensCalibration,
+) -> WCSSolution:
+    """Linear fit on pixels undistorted with a kept calibration."""
+    if tuple(frame_shape) != lens.frame_shape:
+        raise ValueError(
+            f"lens calibration is for frames of shape {lens.frame_shape}, "
+            f"got {tuple(frame_shape)}"
+        )
+    undistorted = []
+    for m in matches:
+        x, y = lens.undistort(m.x_px, m.y_px)
+        undistorted.append(replace(m, x_px=x, y_px=y))
+    wcs = replace(
+        fit_wcs(undistorted, frame_shape, max_residual_arcsec),
+        sip_a1=lens.a1,
+        sip_a2=lens.a2,
+        sip_cx=lens.cx,
+        sip_cy=lens.cy,
+        sip_rhalf=lens.r_half,
+    )
+    if wcs.n_stars < _MIN_SIP_STARS:
+        logger.warning(
+            "plate solution rests on %d stars, too few to check it "
+            "(%d needed) — accuracy_flag set",
+            wcs.n_stars,
+            _MIN_SIP_STARS,
+        )
+        return replace(wcs, accuracy_flag=True)
+    return _check_accuracy(wcs, matches, frame_shape, accuracy_budget_arcsec)
+
+
 def fit_wcs_sip(
     matches: list[StarMatch],
     frame_shape: tuple[int, int],
@@ -576,6 +625,7 @@ def fit_wcs_sip(
     accuracy_budget_arcsec: float = 10.0,
     *,
     allow_2d_cubic: bool = False,
+    lens: LensCalibration | None = None,
 ) -> WCSSolution:
     """Fit a **distortion-aware** WCS: linear TAN + a radial SIP term.
 
@@ -617,6 +667,14 @@ def fit_wcs_sip(
         Post-solve accuracy self-check threshold (arcsec).  Default 10.0 =
         OpTA.NOD.ACC (≤ 10.0″ RMS per node, ``opta-engineering/SYSTEMS.md``).
         This does not alter the fit — it only controls ``accuracy_flag``.
+    allow_2d_cubic : bool
+        Also try the 20-parameter 2-D cubic model (from 24 stars).
+    lens : LensCalibration | None
+        Distortion measured before (:mod:`opta_pipeline.lens`).  It is applied
+        as it is and only the linear plate parameters are fitted, so the
+        solution stays sound with few stars; ``allow_2d_cubic`` has no effect.
+        ``accuracy_flag`` is always set below 8 fitted stars.  A calibration
+        that no longer fits the lens is not replaced by a fresh fit.
 
     Returns
     -------
@@ -624,8 +682,17 @@ def fit_wcs_sip(
         Plate solution with ``sip_a1/sip_a2`` populated (zero when the
         F-test keeps the linear model) and ``accuracy_flag`` set by the
         post-solve budget check.
+
+    Raises
+    ------
+    ValueError
+        If *lens* belongs to another frame shape, or as :func:`fit_wcs`.
     """
-    if len(matches) < 8:
+    if lens is not None:
+        return _fit_wcs_with_lens(
+            matches, frame_shape, max_residual_arcsec, accuracy_budget_arcsec, lens
+        )
+    if len(matches) < _MIN_SIP_STARS:
         # Two extra DOF need a comfortable margin of constraints; fall back.
         return _check_accuracy(
             fit_wcs(matches, frame_shape, max_residual_arcsec),
@@ -698,7 +765,7 @@ def fit_wcs_sip(
         m for m, r in zip(current, per_match)
         if r <= max_residual_arcsec * 100.0
     ]
-    if 8 <= len(keep) < len(current) and 2 * len(keep) >= len(current):
+    if _MIN_SIP_STARS <= len(keep) < len(current) and 2 * len(keep) >= len(current):
         p, per_match = _solve(keep, p)
         current = keep
 
@@ -876,7 +943,7 @@ def fit_wcs_sip(
     #     degenerate-prune guard) — safe now that the model choice is made,
     #     and it keeps moderate mismatches out of the reported solution. ---
     keep = [m for m, r in zip(current, per_match) if r <= max_residual_arcsec]
-    if 8 <= len(keep) < len(current) and 2 * len(keep) >= len(current):
+    if _MIN_SIP_STARS <= len(keep) < len(current) and 2 * len(keep) >= len(current):
         p, per_match = _solve(keep, p)
         current = keep
     rms = float(np.sqrt(np.mean(per_match**2)))
@@ -910,6 +977,23 @@ def fit_wcs_sip(
 # ---------------------------------------------------------------------------
 
 
+def _undistort_radial(
+    x: _Pixels,
+    y: _Pixels,
+    a1: float,
+    a2: float,
+    cx: float,
+    cy: float,
+    r_half: float,
+) -> tuple[_Pixels, _Pixels]:
+    """Radial undistortion about ``(cx, cy)``; scalars or arrays."""
+    dx = x - cx
+    dy = y - cy
+    rn2 = (dx * dx + dy * dy) / (r_half * r_half)
+    f = 1.0 + a1 * rn2 + a2 * rn2 * rn2
+    return cx + dx * f, cy + dy * f
+
+
 def _undistort(wcs: WCSSolution, x: float, y: float) -> tuple[float, float]:
     """Map a measured (distorted) pixel to its ideal gnomonic pixel.
 
@@ -926,11 +1010,9 @@ def _undistort(wcs: WCSSolution, x: float, y: float) -> tuple[float, float]:
         return x + wcs.sip_rhalf * dx_s, y + wcs.sip_rhalf * dy_s
     if wcs.sip_a1 == 0.0 and wcs.sip_a2 == 0.0:
         return x, y
-    dx = x - wcs.sip_cx
-    dy = y - wcs.sip_cy
-    rn2 = (dx * dx + dy * dy) / (wcs.sip_rhalf * wcs.sip_rhalf)
-    f = 1.0 + wcs.sip_a1 * rn2 + wcs.sip_a2 * rn2 * rn2
-    return wcs.sip_cx + dx * f, wcs.sip_cy + dy * f
+    return _undistort_radial(
+        x, y, wcs.sip_a1, wcs.sip_a2, wcs.sip_cx, wcs.sip_cy, wcs.sip_rhalf
+    )
 
 
 def _redistort(

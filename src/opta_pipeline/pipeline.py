@@ -470,10 +470,11 @@ def _fit_wcs_for(
 
     ``fit_wcs_sip`` adds a radial SIP term for the wide prime's barrel and
     degrades to the linear solution when no distortion is present, so the
-    same call covers both the clean and the distorted regimes.  Both paths
-    run the post-solve OpTA.NOD.ACC self-check (``fit_wcs_sip`` internally;
-    the bare ``fit_wcs`` result is wrapped here), so ``accuracy_flag`` is
-    set consistently regardless of ``sip_distortion``.
+    same call covers both the clean and the distorted regimes.  With
+    ``astrometry.lens_calibration`` set the kept distortion is applied instead
+    of a fresh fit.  Both paths run the post-solve OpTA.NOD.ACC self-check
+    (``fit_wcs_sip`` internally; the bare ``fit_wcs`` result is wrapped here),
+    so ``accuracy_flag`` is set consistently regardless of ``sip_distortion``.
     """
     if config.astrometry.sip_distortion:
         return fit_wcs_sip(
@@ -481,6 +482,7 @@ def _fit_wcs_for(
             frame_shape=shape,
             max_residual_arcsec=config.astrometry.max_residual_arcsec,
             allow_2d_cubic=config.astrometry.sip_2d_cubic,
+            lens=config.astrometry.lens_calibration,
         )
     return _check_accuracy(
         fit_wcs(

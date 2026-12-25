@@ -230,6 +230,10 @@ class AstrometryConfig:
     # barrel a linear solve cannot absorb; degrades to linear when distortion
     # is absent, so it is safe to leave on.
     sip_distortion: bool = True
+    # Take the annual aberration of the plate stars out of the exported
+    # directions (astrometry.correct_annual_aberration).  Either way I-02 and
+    # TDM say which was done (Tracklet.angle_kind).
+    annual_aberration_correction: bool = False
     # Consumption policy for the post-solve OpTA.NOD.ACC self-check
     # (WCSSolution.accuracy_flag): False (default) = annotate-only — flagged
     # frames still contribute astrometry, but FrameDetections carry
@@ -467,6 +471,9 @@ class PipelineConfig:
                 ),
                 rolling_shutter_correction=bool(ast["rolling_shutter_correction"]),
                 sip_distortion=bool(ast.get("sip_distortion", True)),
+                annual_aberration_correction=bool(
+                    ast.get("annual_aberration_correction", False)
+                ),
                 skip_flagged_frames=bool(ast.get("skip_flagged_frames", False)),
                 sip_2d_cubic=bool(ast.get("sip_2d_cubic", False)),
             ),

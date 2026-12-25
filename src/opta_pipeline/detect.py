@@ -69,6 +69,12 @@ class Detection:
         True if elongation > elongation_threshold at detection time.
     fwhm_px : float
         Equivalent circular FWHM in pixels (geometric mean of semi-axes × 2.355).
+    predicted : bool
+        True if ``x, y`` was computed from a track-and-stack solution and not
+        measured on this frame.
+    position_sigma_px : float | None
+        Per-axis 1-sigma of ``x, y`` in pixels where it is known; None means
+        the usual centroiding error (see ``astrometrise_detections``).
     """
 
     x: float
@@ -80,6 +86,8 @@ class Detection:
     flux_e: float
     is_streak: bool
     fwhm_px: float
+    predicted: bool = False
+    position_sigma_px: float | None = None
 
 
 # ---------------------------------------------------------------------------

@@ -40,6 +40,7 @@ import logging
 import math
 from dataclasses import dataclass, replace
 
+import erfa
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.stats import f as f_distribution
@@ -58,6 +59,9 @@ __all__ = [
     "radec_to_pixels",
     "apply_rolling_shutter_correction",
     "astrometrise_detections",
+    "correct_annual_aberration",
+    "ANGLE_KIND_CORRECTED",
+    "ANGLE_KIND_UNCORRECTED",
 ]
 
 # ---------------------------------------------------------------------------
@@ -1132,10 +1136,68 @@ def apply_rolling_shutter_correction(
 # ---------------------------------------------------------------------------
 
 
+#: Annual aberration of the plate stars taken out: direction from the station
+#: in GCRS axes, light time not removed.
+ANGLE_KIND_CORRECTED = "TOPOCENTRIC_ASTROMETRIC"
+#: Position relative to the catalog places of the stars: for an Earth satellite
+#: off by the annual aberration, up to 20.8 arcsec.
+ANGLE_KIND_UNCORRECTED = "STAR_RELATIVE"
+
+
+def _earth_velocity_c(utc_mjd: float) -> np.ndarray:
+    """Barycentric velocity of the Earth in units of c, ICRS axes.
+
+    UTC stands in for TDB; the 70 s change the aberration by 0.0003 arcsec.
+    """
+    _, barycentric = erfa.epv00(2400000.5, utc_mjd)
+    au_day_in_c = erfa.DAU / erfa.DAYSEC / erfa.CMPS
+    return np.array(barycentric["v"]) * au_day_in_c
+
+
+def _add_aberration(
+    ra_deg: float, dec_deg: float, velocity_c: np.ndarray
+) -> tuple[float, float]:
+    direction = erfa.s2c(math.radians(ra_deg), math.radians(dec_deg))
+    inv_gamma = math.sqrt(1.0 - float(velocity_c @ velocity_c))
+    ra, dec = erfa.c2s(erfa.ab(direction, velocity_c, 1.0, inv_gamma))
+    return math.degrees(ra) % 360.0, math.degrees(dec)
+
+
+def correct_annual_aberration(
+    ra_deg: float, dec_deg: float, utc_mjd: float
+) -> tuple[float, float]:
+    """Plate-solved position of an Earth satellite -> direction in GCRS axes.
+
+    The stars are seen displaced towards the Earth's barycentric velocity (by
+    up to 20.8 arcsec), but the plate solve gives them their catalog places.  A
+    satellite moves with the Earth and is not displaced, so its plate-solved
+    position is off by the same amount AGAINST the velocity.  This adds the
+    displacement of the stars.
+
+    The aberration from the rotation of the Earth needs no correction: it acts
+    on stars and satellite alike.  Light time is not removed.
+
+    Parameters
+    ----------
+    ra_deg, dec_deg : float
+        Position from the plate solve (degrees, ICRS catalog places).
+    utc_mjd : float
+        Time of the frame, UTC Modified Julian Date.
+
+    Returns
+    -------
+    tuple[float, float]
+        RA in [0, 360) and Dec, degrees: direction from the station, GCRS axes.
+    """
+    return _add_aberration(ra_deg, dec_deg, _earth_velocity_c(utc_mjd))
+
+
 def astrometrise_detections(
     detections: list[Detection],
     wcs: WCSSolution,
     pixel_scale_arcsec: float | None = None,
+    *,
+    aberration_utc_mjd: float | None = None,
 ) -> list[AstrometricDetection]:
     """Apply a WCS solution to a list of detections.
 
@@ -1148,6 +1210,9 @@ def astrometrise_detections(
     pixel_scale_arcsec : float | None
         Pixel scale (arcsec/px) for uncertainty propagation.  If None,
         derived from the CD matrix determinant.
+    aberration_utc_mjd : float | None
+        Time of the frame.  If given, the annual aberration of the plate
+        stars is taken out (:func:`correct_annual_aberration`).
 
     Returns
     -------
@@ -1166,13 +1231,22 @@ def astrometrise_detections(
     # centroiding floor is folded in.  The 0.3 px centroiding term is already
     # per-axis and is NOT halved.  Fixed here only: rms_arcsec keeps its
     # radial definition, which the accuracy_flag policy and ~15 pinned
-    # thresholds depend on.
-    centroiding_arcsec = 0.3 * pixel_scale_arcsec
-    sigma_arcsec = math.sqrt(wcs.rms_arcsec**2 / 2.0 + centroiding_arcsec**2)
+    # thresholds depend on.  A detection that brings its own position error
+    # (a predicted track-and-stack point) replaces the 0.3 px.
+    plate_var_arcsec2 = wcs.rms_arcsec**2 / 2.0
 
+    velocity_c = (
+        None if aberration_utc_mjd is None else _earth_velocity_c(aberration_utc_mjd)
+    )
     results: list[AstrometricDetection] = []
     for det in detections:
         ra, dec = pixels_to_radec(wcs, det.x, det.y)
+        if velocity_c is not None:
+            ra, dec = _add_aberration(ra, dec, velocity_c)
+        sigma_px = 0.3 if det.position_sigma_px is None else det.position_sigma_px
+        sigma_arcsec = math.sqrt(
+            plate_var_arcsec2 + (sigma_px * pixel_scale_arcsec) ** 2
+        )
         results.append(
             AstrometricDetection(
                 detection=det,

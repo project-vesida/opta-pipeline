@@ -16,6 +16,17 @@ Structure (one message per file)
   ``ANGLE_1 = <epoch> <ra_deg>`` / ``ANGLE_2 = <epoch> <dec_deg>`` records
   (section 3.5.4: angles are degrees; ``ANGLE_TYPE = RADEC`` requires an
   inertial ``REFERENCE_FRAME``).
+* A segment that contains predicted points (``TrackletPoint.predicted``) says
+  how many in a ``COMMENT`` after ``META_START``, the place table 3-3 gives
+  for comments.  The TDM has no field for this on a single observation; the
+  I-02 records do.
+* What the angles are (``Tracklet.angle_kind``) is a ``COMMENT`` there too.
+  Positions with the annual aberration taken out also get
+  ``CORRECTION_ABERRATION_YEARLY`` and ``CORRECTIONS_APPLIED = YES``, as in the
+  optical example of figure E-22.  Positions without the correction get no
+  such keyword: the standard defines its value as one that should be added to
+  the data, and one number added to both angles is wrong for a shift that
+  depends on the direction.
 
 Modelled on the standard's own ground-based optical example (figure E-16):
 ``PARTICIPANT_1`` is the sensor/station, ``PARTICIPANT_2`` the tracked
@@ -44,6 +55,7 @@ from pathlib import Path
 
 import numpy as np
 
+from opta_pipeline.astrometry import ANGLE_KIND_CORRECTED
 from opta_pipeline.tracklet import Tracklet
 
 __all__ = [
@@ -54,6 +66,10 @@ __all__ = [
 ]
 
 TDM_VERSION = "2.0"
+
+# Constant of aberration (20.49552 arcsec) in degrees, the value of figure
+# E-22.  It names the correction; the shift applied to each point is a vector.
+_ABERRATION_CONSTANT_DEG = "0.0056932"
 
 # MJD epoch: 1858-11-17T00:00:00 UTC.
 _MJD_EPOCH = datetime(1858, 11, 17, tzinfo=UTC)
@@ -113,8 +129,32 @@ def _segment_lines(
             f"tracklet {tracklet.object_id!r} has no points; a TDM segment "
             "requires at least one ANGLE_1/ANGLE_2 pair"
         )
+    n_predicted = sum(p.predicted for p in points)
+    comments = (
+        [
+            f"COMMENT VESIDA_PREDICTED_POINTS = {n_predicted}",
+            "COMMENT Predicted points come from one position and one rate"
+            " fitted over the window; they are not independent.",
+        ]
+        if n_predicted
+        else []
+    )
+    corrections: list[str] = []
+    if tracklet.angle_kind is not None:
+        comments.append(f"COMMENT VESIDA_ANGLE_KIND = {tracklet.angle_kind}")
+        if tracklet.angle_kind == ANGLE_KIND_CORRECTED:
+            corrections = [
+                f"CORRECTION_ABERRATION_YEARLY = {_ABERRATION_CONSTANT_DEG}",
+                "CORRECTIONS_APPLIED = YES",
+            ]
+        else:
+            comments.append(
+                "COMMENT Annual aberration is NOT corrected: angles are relative"
+                " to the catalog places of the stars."
+            )
     lines = [
         "META_START",
+        *comments,
         f"TRACK_ID = {tracklet.object_id}",
         "TIME_SYSTEM = UTC",
         f"START_TIME = {mjd_to_ccsds_epoch(points[0].utc_mjd)}",
@@ -125,6 +165,7 @@ def _segment_lines(
         "PATH = 2,1",
         "ANGLE_TYPE = RADEC",
         f"REFERENCE_FRAME = {reference_frame}",
+        *corrections,
         "META_STOP",
         "DATA_START",
     ]

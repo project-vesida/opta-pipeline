@@ -29,7 +29,12 @@ from opta_pipeline.config import (
     DEFAULTS_PATH,
     PipelineConfig,
 )
-from opta_pipeline.lens import LensCalibration, fit_lens_calibration
+from opta_pipeline.lens import (
+    LensCalibration,
+    check_lens_calibration,
+    fit_lens_calibration,
+    update_lens_calibration,
+)
 from opta_pipeline.pipeline import _fit_wcs_for
 
 _CONFIG = PipelineConfig.default()
@@ -62,12 +67,15 @@ def _matches(
     centre: tuple[float, float] = _CENTRE,
     k1: float = _BARREL,
     noise: float = 0.1,
+    zoom: float = 1.0,
 ) -> list[StarMatch]:
     rng = np.random.default_rng(seed)
     out = []
     for _ in range(n):
         x, y = rng.uniform(0, _W), rng.uniform(0, _H)
         ra, dec = pixels_to_radec(_TRUE, x, y)
+        x = _CENTRE[0] + zoom * (x - _CENTRE[0])
+        y = _CENTRE[1] + zoom * (y - _CENTRE[1])
         xm, ym = _image(x, y, centre, k1)
         out.append(
             StarMatch(xm + rng.normal(0, noise), ym + rng.normal(0, noise), ra, dec)
@@ -291,3 +299,190 @@ def test_calibration_without_distortion_model_is_refused(
     lens.save(tmp_path / "lens.yaml")
     with pytest.raises(ValueError, match="sip_distortion"):
         _config_with(tmp_path, lens_calibration="lens.yaml", sip_distortion=False)
+
+
+# ---------------------------------------------------------------------------
+# Drift
+# ---------------------------------------------------------------------------
+
+_OFF_CENTRE = (_CENTRE[0] + 5.0, _CENTRE[1] + 5.0)
+
+
+def _frames(
+    n_frames: int, n: int, centre: tuple[float, float] = _CENTRE, k1: float = _BARREL
+) -> list[list[StarMatch]]:
+    return [_matches(n, 100 + i, centre, k1) for i in range(n_frames)]
+
+
+def test_unchanged_lens_stays_ok(lens: LensCalibration) -> None:
+    status = check_lens_calibration(lens, _frames(20, 130), _MAX_RESIDUAL)
+    assert status.state == "ok"
+    assert len(status.frame_errors_arcsec) == 20
+    assert sum(e > 0.0 for e in status.frame_errors_arcsec) <= 1
+
+
+def test_focal_length_change_alone_is_no_drift(lens: LensCalibration) -> None:
+    """The plate solution of each frame absorbs the scale."""
+    frames = [_matches(400, seed, zoom=1.001) for seed in range(3)]
+    assert check_lens_calibration(lens, frames, _MAX_RESIDUAL).state == "ok"
+
+
+def test_small_change_is_drifting(lens: LensCalibration) -> None:
+    frames = _frames(3, 400, k1=_BARREL + 0.0002)
+    status = check_lens_calibration(lens, frames, _MAX_RESIDUAL)
+    assert status.state == "drifting"
+    assert 0.0 < status.corner_error_arcsec <= _BUDGET_ARCSEC
+
+
+@pytest.mark.parametrize(
+    ("centre", "k1"), [(_CENTRE, _BARREL + 0.0005), (_OFF_CENTRE, _BARREL)]
+)
+def test_stale_calibration_is_reported_and_repaired(
+    lens: LensCalibration, centre: tuple[float, float], k1: float
+) -> None:
+    """Over budget at the corner although no frame carries accuracy_flag."""
+    frames = _frames(3, 130, centre, k1)
+    probe = _matches(1000, 99, centre, k1)
+    before = fit_wcs_sip(probe, _SHAPE, _MAX_RESIDUAL, lens=lens)
+    error = _corner_error_arcsec(before, centre, k1)
+    assert error > _BUDGET_ARCSEC and not before.accuracy_flag
+
+    status = check_lens_calibration(lens, frames, _MAX_RESIDUAL)
+    assert status.state == "stale"
+    assert status.corner_error_arcsec == pytest.approx(error, abs=6.0)
+
+    updated = update_lens_calibration(lens, frames, _MAX_RESIDUAL, temp_c=20.0)
+    after = fit_wcs_sip(probe, _SHAPE, _MAX_RESIDUAL, lens=updated)
+    assert _corner_error_arcsec(after, centre, k1) < 0.7 * _BUDGET_ARCSEC
+    assert (updated.node_id, updated.temp_c, updated.utc_mjd) == ("NODE-01", 20.0, None)
+    assert updated.n_stars == pytest.approx(390, abs=4)
+
+
+def test_400_matches_show_drift_at_the_budgeted_noise(lens: LensCalibration) -> None:
+    """The number of matches docs/interfaces.md recommends for noisy centroids."""
+    frames = [
+        _matches(400, seed, _OFF_CENTRE, noise=CENTROIDING_FRACTION_PX)
+        for seed in range(100, 103)
+    ]
+    assert check_lens_calibration(lens, frames, _MAX_RESIDUAL).state == "stale"
+
+
+def _with_mismatches(
+    matches: list[StarMatch], n: int, offset_px: float
+) -> list[StarMatch]:
+    """The first *n* stars paired wrongly, each off in another direction."""
+    wrong = [
+        dataclasses.replace(
+            m,
+            x_px=m.x_px + offset_px * math.cos(i),
+            y_px=m.y_px + offset_px * math.sin(i),
+        )
+        for i, m in enumerate(matches[:n])
+    ]
+    return wrong + matches[n:]
+
+
+@pytest.mark.parametrize(
+    ("n_wrong", "offset_px"),
+    [((1, 1, 1), 15.0), ((0, 0, 1), 15.0), ((10, 10, 10), 40.0)],
+)
+@pytest.mark.parametrize(
+    ("centre", "k1", "state"),
+    [
+        (_CENTRE, _BARREL, "ok"),
+        (_CENTRE, _BARREL + 0.0005, "stale"),
+        (_CENTRE, _BARREL + 0.001, "stale"),
+        (_OFF_CENTRE, _BARREL, "stale"),
+    ],
+)
+def test_mismatches_do_not_change_the_verdict(
+    lens: LensCalibration,
+    centre: tuple[float, float],
+    k1: float,
+    state: str,
+    n_wrong: tuple[int, ...],
+    offset_px: float,
+) -> None:
+    frames = [
+        _with_mismatches(matches, n, offset_px)
+        for matches, n in zip(_frames(3, 130, centre, k1), n_wrong, strict=True)
+    ]
+    assert check_lens_calibration(lens, frames, _MAX_RESIDUAL).state == state
+
+
+def test_unusable_newest_frame_does_not_hide_drift(lens: LensCalibration) -> None:
+    """A frame of mostly wrong pairs is left out, not counted as free of drift."""
+    frames = _frames(4, 130, k1=_BARREL + 0.0005)
+    frames[3] = _with_mismatches(frames[3], 100, 200.0)
+    status = check_lens_calibration(lens, frames, _MAX_RESIDUAL)
+    assert (status.state, len(status.frame_errors_arcsec)) == ("stale", 3)
+
+
+def test_drift_must_show_in_three_frames_in_a_row(lens: LensCalibration) -> None:
+    good, bad = _frames(1, 400), _frames(3, 400, k1=_BARREL + 0.0005)
+    state = [
+        check_lens_calibration(lens, frames, _MAX_RESIDUAL).state
+        for frames in (bad[:2], bad[:2] + good, good + bad)
+    ]
+    assert state == ["unknown", "ok", "stale"]
+
+
+def test_frames_with_few_matches_are_not_judged(lens: LensCalibration) -> None:
+    frames = _frames(5, 129, k1=_BARREL + 0.001)
+    status = check_lens_calibration(lens, frames, _MAX_RESIDUAL)
+    assert (status.state, status.frame_errors_arcsec) == ("unknown", ())
+
+
+def test_low_elevation_refraction_shows_as_drift() -> None:
+    """The documented limit: take the frames high in the sky."""
+
+    def refracted(elevation: float, n: int, seed: int) -> list[StarMatch]:
+        # Declination plays the elevation; stars appear higher than they are.
+        pointing = dataclasses.replace(_TRUE, crval2=elevation)
+        out = []
+        for m in _matches(n, seed):
+            ideal = radec_to_pixels(_TRUE, m.ra_deg, m.dec_deg)
+            ra, seen = pixels_to_radec(pointing, *ideal)
+            # Bennett (1982), arcminutes for an apparent elevation in degrees.
+            lift = 1.0 / math.tan(math.radians(seen + 7.31 / (seen + 4.4))) / 60.0
+            out.append(StarMatch(m.x_px, m.y_px, ra, seen - lift))
+        return out
+
+    lens = fit_lens_calibration(refracted(60.0, 1000, 0), _SHAPE, _MAX_RESIDUAL)
+    high, low = (
+        check_lens_calibration(
+            lens, [refracted(e, 400, seed) for seed in (1, 2, 3)], _MAX_RESIDUAL
+        )
+        for e in (60.0, 30.0)
+    )
+    assert high.state == "ok"
+    assert low.state != "ok"
+
+
+def test_update_is_pulled_towards_the_old_values(lens: LensCalibration) -> None:
+    """Heavier old values keep the coefficients closer to them."""
+    frames = _frames(3, 130, k1=_BARREL + 0.0005)
+    change = [
+        abs(
+            update_lens_calibration(
+                lens, frames, _MAX_RESIDUAL, prior_stars=prior
+            ).undistort(0.0, 0.0)[0]
+            - lens.undistort(0.0, 0.0)[0]
+        )
+        for prior in (0.0, 400.0, 1e6)
+    ]
+    assert change[0] > 1.3 * change[1] > 10.0 * change[2]
+
+
+def test_update_drops_mismatches(lens: LensCalibration) -> None:
+    frames = _frames(3, 130)
+    frames[0][:10] = [
+        dataclasses.replace(m, y_px=m.y_px + 15.0) for m in frames[0][:10]
+    ]
+    assert update_lens_calibration(lens, frames, _MAX_RESIDUAL).n_stars <= 380
+
+
+def test_update_refuses_poor_star_fields(lens: LensCalibration) -> None:
+    for frames in ([], _frames(20, 7), _frames(9, 11)):
+        with pytest.raises(ValueError, match="at least 100"):
+            update_lens_calibration(lens, frames, _MAX_RESIDUAL)

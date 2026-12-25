@@ -19,7 +19,7 @@ Read this before working in `opta-pipeline`. Humans: `README.md` covers install 
 | `calibrate.py` | Dark, flat, mesh background |
 | `detect.py` | Source extraction, centroiding, streak classification |
 | `astrometry.py` | WCS fit (TAN + SIP), blind solve entry points |
-| `lens.py` | `LensCalibration`: radial distortion and optical centre measured once, saved as YAML, applied by `fit_wcs_sip` |
+| `lens.py` | `LensCalibration`: radial distortion and optical centre measured once, saved as YAML, applied by `fit_wcs_sip`; drift check and refit over several frames |
 | `catalog.py`, `procedural_catalog.py`, `match.py` | Reference-catalog backends (procedural default, Gaia DR3 extract) and star matching |
 | `stack.py`, `likelihood.py`, `coarse_fine.py` | Shift-and-add reference, ψ/φ matched-filter track-and-stack, blind coarse-to-fine velocity search |
 | `tracklet.py` | Hungarian linking, linear-motion QC, I-02 records |

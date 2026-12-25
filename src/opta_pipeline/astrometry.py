@@ -595,12 +595,8 @@ def _fit_wcs_with_lens(
             f"lens calibration is for frames of shape {lens.frame_shape}, "
             f"got {tuple(frame_shape)}"
         )
-    undistorted = []
-    for m in matches:
-        x, y = lens.undistort(m.x_px, m.y_px)
-        undistorted.append(replace(m, x_px=x, y_px=y))
     wcs = replace(
-        fit_wcs(undistorted, frame_shape, max_residual_arcsec),
+        fit_wcs(lens.undistort_matches(matches), frame_shape, max_residual_arcsec),
         sip_a1=lens.a1,
         sip_a2=lens.a2,
         sip_cx=lens.cx,

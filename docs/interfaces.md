@@ -92,3 +92,29 @@ the folder of the config file. The default `null` keeps the fit per frame.
 A calibration holds for one lens, focus setting and frame shape. Frames of another shape raise a
 `ValueError`. With a calibration, a plate fit on fewer than 8 stars always carries `accuracy_flag`, because
 its residuals cannot show an error.
+
+Temperature and focus change the lens. Collect star matches from frames of a night and check the file:
+
+```python
+from opta_pipeline.lens import LensCalibration, check_lens_calibration, update_lens_calibration
+
+lens = LensCalibration.load("lens.yaml")
+status = check_lens_calibration(lens, frames, gate)   # frames: one list of StarMatch per frame
+if status.state == "stale":
+    update_lens_calibration(lens, frames, gate, temp_c=4.0).save("lens-new.yaml")
+```
+
+| `status.state` | Meaning |
+|---|---|
+| `ok` | The newest three frames do not all show an error |
+| `drifting` | They do; `corner_error_arcsec` is within the 10 arcsec budget |
+| `stale` | They do, and the error is over the budget |
+| `unknown` | Fewer than three frames could be judged |
+
+The check needs 130 matches per frame. It drops mismatches first; at least 100 matches must remain, some of
+them in each corner. Other frames are left out. At 0.3 px centroid noise use about 400 matches per frame:
+with 130 the check mostly misses an optical centre that moved by 5 pixels (14 arcsec at the worst corner).
+
+The refit shares one distortion between all frames and is pulled towards the old values, which count like
+100 stars (`prior_stars`). The pipeline calls neither function by itself. Use frames taken high in the sky:
+refraction near the horizon looks like a changed lens.

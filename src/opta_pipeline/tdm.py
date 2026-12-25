@@ -16,6 +16,10 @@ Structure (one message per file)
   ``ANGLE_1 = <epoch> <ra_deg>`` / ``ANGLE_2 = <epoch> <dec_deg>`` records
   (section 3.5.4: angles are degrees; ``ANGLE_TYPE = RADEC`` requires an
   inertial ``REFERENCE_FRAME``).
+* A segment that contains predicted points (``TrackletPoint.predicted``) says
+  how many in a ``COMMENT`` after ``META_START``, the place table 3-3 gives
+  for comments.  The TDM has no field for this on a single observation; the
+  I-02 records do.
 
 Modelled on the standard's own ground-based optical example (figure E-16):
 ``PARTICIPANT_1`` is the sensor/station, ``PARTICIPANT_2`` the tracked
@@ -113,8 +117,19 @@ def _segment_lines(
             f"tracklet {tracklet.object_id!r} has no points; a TDM segment "
             "requires at least one ANGLE_1/ANGLE_2 pair"
         )
+    n_predicted = sum(p.predicted for p in points)
+    comments = (
+        [
+            f"COMMENT VESIDA_PREDICTED_POINTS = {n_predicted}",
+            "COMMENT Predicted points come from one position and one rate"
+            " fitted over the window; they are not independent.",
+        ]
+        if n_predicted
+        else []
+    )
     lines = [
         "META_START",
+        *comments,
         f"TRACK_ID = {tracklet.object_id}",
         "TIME_SYSTEM = UTC",
         f"START_TIME = {mjd_to_ccsds_epoch(points[0].utc_mjd)}",

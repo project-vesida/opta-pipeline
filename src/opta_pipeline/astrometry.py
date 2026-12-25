@@ -1166,13 +1166,17 @@ def astrometrise_detections(
     # centroiding floor is folded in.  The 0.3 px centroiding term is already
     # per-axis and is NOT halved.  Fixed here only: rms_arcsec keeps its
     # radial definition, which the accuracy_flag policy and ~15 pinned
-    # thresholds depend on.
-    centroiding_arcsec = 0.3 * pixel_scale_arcsec
-    sigma_arcsec = math.sqrt(wcs.rms_arcsec**2 / 2.0 + centroiding_arcsec**2)
+    # thresholds depend on.  A detection that brings its own position error
+    # (a predicted track-and-stack point) replaces the 0.3 px.
+    plate_var_arcsec2 = wcs.rms_arcsec**2 / 2.0
 
     results: list[AstrometricDetection] = []
     for det in detections:
         ra, dec = pixels_to_radec(wcs, det.x, det.y)
+        sigma_px = 0.3 if det.position_sigma_px is None else det.position_sigma_px
+        sigma_arcsec = math.sqrt(
+            plate_var_arcsec2 + (sigma_px * pixel_scale_arcsec) ** 2
+        )
         results.append(
             AstrometricDetection(
                 detection=det,

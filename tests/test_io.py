@@ -35,6 +35,8 @@ _OPTICS = VILTROX_85_F14_PRESET
 
 # I-02 required fields (SYSTEMS.md interface spec)
 _I02_REQUIRED = {"ra", "dec", "utc", "sigma_ra", "sigma_dec", "object_id", "node_id"}
+# Documented in docs/interfaces.md; readers must accept records without them.
+_I02_OPTIONAL = {"predicted"}
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +157,7 @@ class TestI02RequiredFields:
         """Records should not carry fields beyond the I-02 spec."""
         t = _make_tracklet()
         for rec in t.to_records():
-            extra = set(rec.keys()) - _I02_REQUIRED
+            extra = set(rec.keys()) - _I02_REQUIRED - _I02_OPTIONAL
             assert not extra, f"Unexpected I-02 fields: {extra}"
 
 

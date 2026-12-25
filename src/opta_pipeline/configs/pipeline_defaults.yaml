@@ -130,3 +130,5 @@ output:
     - sigma_dec                 # arcsec, per-axis
     - object_id                 # TLE NORAD ID if matched, null otherwise
     - node_id                   # node identifier
+  optional_fields:              # absent = unknown
+    - predicted                 # true: position computed from a stack, not measured on this frame

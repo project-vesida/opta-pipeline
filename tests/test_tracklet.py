@@ -15,18 +15,22 @@ Validates:
   - Crossing tracks: the motion-model cost keeps crossing tracks on their
     own partners (no swap), incl. with a dropped frame at the crossing and
     across the RA 0/360 branch cut; co-moving close pairs stay separate
+  - Duplicate check: a part of an arc is recognised at any declination
 """
 
 from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from opta_pipeline.astrometry import AstrometricDetection
+from opta_pipeline.config import PipelineConfig
 from opta_pipeline.detect import Detection
+from opta_pipeline.pipeline import _dedup_cross_window
 from opta_pipeline.tracklet import (
     FrameDetections,
     Tracklet,
@@ -81,6 +85,23 @@ def _make_frame(
     )
 
 
+def _great_circle_point(
+    ra0: float, dec0: float, east: float, north: float, arc_arcsec: float
+) -> tuple[float, float]:
+    """(ra, dec) after `arc_arcsec` along the great circle heading (east, north)."""
+    a, d, s = math.radians(ra0), math.radians(dec0), math.radians(arc_arcsec / 3600.0)
+    norm = math.hypot(east, north) or 1.0
+    ue, un = east / norm, north / norm
+    start = (math.cos(d) * math.cos(a), math.cos(d) * math.sin(a), math.sin(d))
+    e_hat = (-math.sin(a), math.cos(a), 0.0)
+    n_hat = (-math.sin(d) * math.cos(a), -math.sin(d) * math.sin(a), math.cos(d))
+    x, y, z = (
+        math.cos(s) * c + math.sin(s) * (ue * e + un * n)
+        for c, e, n in zip(start, e_hat, n_hat)
+    )
+    return math.degrees(math.atan2(y, x)), math.degrees(math.asin(z))
+
+
 def _straight_line_frames(
     n_frames: int = 10,
     ra0: float = 135.0,
@@ -91,19 +112,22 @@ def _straight_line_frames(
     rng: np.random.Generator | None = None,
     dt_s: float = 0.04,  # 25 fps — 500 arcsec/s × 0.04s = 20 arcsec/frame
 ) -> list[FrameDetections]:
-    """Synthetic satellite: constant angular velocity, one detection per frame.
+    """Synthetic satellite: constant-rate great circle, one detection per frame.
 
+    The rates are the east (RA·cos(dec)) and north components at (ra0, dec0).
     RA is emitted in the canonical [0, 360) convention (as astrometry would
     produce), so a track started near RA 360 crosses the 0/360 branch cut.
     """
     if rng is None:
         rng = np.random.default_rng(0)
     cos_dec = math.cos(math.radians(dec0))
+    rate = math.hypot(ra_rate_arcsec_s, dec_rate_arcsec_s)
     frames = []
     for i in range(n_frames):
         t_s = i * dt_s
-        ra = ra0 + (ra_rate_arcsec_s * t_s) / (cos_dec * 3600.0)
-        dec = dec0 + dec_rate_arcsec_s * t_s / 3600.0
+        ra, dec = _great_circle_point(
+            ra0, dec0, ra_rate_arcsec_s, dec_rate_arcsec_s, rate * t_s
+        )
         if noise_arcsec > 0:
             ra += rng.normal(0, noise_arcsec / (cos_dec * 3600.0))
             dec += rng.normal(0, noise_arcsec / 3600.0)
@@ -279,6 +303,104 @@ class TestGapTolerance:
         )
         # Should produce two separate tracklets (before and after gap)
         assert len(tracklets) == 2
+
+
+# ---------------------------------------------------------------------------
+# 5a. Great-circle motion at high declination
+# ---------------------------------------------------------------------------
+
+
+class TestGreatCircleMotion:
+    """A noise-free 0.5 deg/s great circle must link whole at any declination.
+
+    With first-order fits in RA/Dec the residual grew with arc length and
+    tan(dec): 25 arcsec RMS over 5 s at Dec 60, above the 15 arcsec gate, so
+    the track was rejected.
+    """
+
+    @pytest.mark.parametrize(
+        ("dec0", "duration_s"),
+        [(0.0, 5.0), (45.0, 5.0), (60.0, 5.0), (75.0, 5.0), (-60.0, 5.0), (47.0, 25.0)],
+    )
+    @pytest.mark.parametrize("heading", [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+    def test_links_into_one_tracklet(
+        self, dec0: float, duration_s: float, heading: tuple[float, float]
+    ) -> None:
+        n = int(duration_s * 25)
+        norm = math.hypot(*heading)
+        frames = _straight_line_frames(
+            n_frames=n,
+            ra0=359.0,  # also crosses the 0/360 branch cut
+            dec0=dec0,
+            ra_rate_arcsec_s=1800.0 * heading[0] / norm,
+            dec_rate_arcsec_s=1800.0 * heading[1] / norm,
+        )
+        tracklets = link_detections(frames, max_rms_arcsec=15.0)
+        assert [len(t.points) for t in tracklets] == [n]
+        assert tracklets[0].rms_arcsec < 0.01
+        rate = math.hypot(
+            tracklets[0].ra_rate_arcsec_s, tracklets[0].dec_rate_arcsec_s
+        )
+        assert rate == pytest.approx(1800.0, rel=1e-6)
+
+    def test_curved_track_is_still_rejected(self) -> None:
+        """The QC keeps rejecting motion that is not constant-rate."""
+        frames = _straight_line_frames(n_frames=50, dec0=60.0)
+        bent = [
+            _make_frame(
+                [
+                    _make_astro(
+                        f.detections[0].ra_deg,
+                        f.detections[0].dec_deg + 0.02 * ((i - 25) / 25) ** 2,
+                    )
+                ],
+                i,
+            )
+            for i, f in enumerate(frames)
+        ]
+        assert link_detections(bent, max_rms_arcsec=15.0) == []
+
+    def test_frames_with_one_shared_time_do_not_raise(self) -> None:
+        """Two frames stamped alike give no rate, and the run goes on."""
+        frames = _straight_line_frames(n_frames=10)
+        frames[1] = replace(frames[1], utc_mjd=frames[0].utc_mjd)
+        tracklets = link_detections(frames, max_rms_arcsec=15.0)
+        assert [len(t.points) for t in tracklets] == [10]
+
+
+class TestDuplicateArcs:
+    """One object seen over different time spans is one object at any declination.
+
+    The duplicate check used to compare the two fits in a flat RA/Dec plane,
+    where the longer arc is curved: at Dec 60 a 5 s arc and its first half
+    disagreed by more than the 30 arcsec radius and both were reported.  The
+    QC limit is opened here so that only the duplicate check decides.
+    """
+
+    _RADIUS = PipelineConfig.default().stacking.dedup_radius_arcsec
+
+    @staticmethod
+    def _arc(dec0: float, part: slice) -> Tracklet:
+        frames = _straight_line_frames(
+            n_frames=125, dec0=dec0, ra_rate_arcsec_s=1800.0, dec_rate_arcsec_s=0.0
+        )[part]
+        (tracklet,) = link_detections(frames, max_rms_arcsec=1000.0)
+        assert len(tracklet.points) == len(frames)
+        return tracklet
+
+    @pytest.mark.parametrize("part", [slice(0, 62), slice(63, 125)])
+    @pytest.mark.parametrize("dec0", [0.0, 60.0, 75.0, -60.0])
+    def test_part_of_an_arc_is_a_duplicate(self, dec0: float, part: slice) -> None:
+        full = self._arc(dec0, slice(0, 125))
+        kept = _dedup_cross_window([full, self._arc(dec0, part)], [0, 1], self._RADIUS)
+        assert kept == [full]
+
+    @pytest.mark.parametrize("dec0", [0.0, 60.0, 75.0])
+    def test_neighbour_60_arcsec_away_is_kept(self, dec0: float) -> None:
+        full = self._arc(dec0, slice(0, 125))
+        neighbour = self._arc(dec0 + 60.0 / 3600.0, slice(0, 62))
+        kept = _dedup_cross_window([full, neighbour], [0, 1], self._RADIUS)
+        assert kept == [full, neighbour]
 
 
 # ---------------------------------------------------------------------------

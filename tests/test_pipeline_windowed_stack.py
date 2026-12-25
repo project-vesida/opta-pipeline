@@ -235,9 +235,10 @@ def test_zero_window_duration_matches_single_stack(windowed_pass: dict) -> None:
 # With overlapping windows the same object is measured by every window whose
 # span contains it, so verbatim concatenation double-counts objects and FPs
 # (inflated det/hr and FAR).  _dedup_cross_window removes duplicates in
-# trajectory space, reusing coarse_fine._tracks_overlap on the fitted sky
-# tracks over the shared time span.  At window_overlap_s = 0 the dedup pass
-# is skipped entirely (byte-identical concatenation — pinned below).
+# trajectory space, comparing the fitted great-circle tracks over the shared
+# time span (high declination: test_tracklet.py, TestDuplicateArcs).
+# At window_overlap_s = 0 the dedup pass is skipped entirely (byte-identical
+# concatenation — pinned below).
 
 from math import cos, radians  # noqa: E402
 

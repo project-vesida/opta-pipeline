@@ -15,11 +15,11 @@ Frames are processed in time order.  At each step an optimal bipartite
 assignment (scipy.optimize.linear_sum_assignment) matches open tracklets to
 detections in the next frame.  The assignment cost is the residual from each
 tracklet's motion model: once a tracklet has >= 2 points, its position at
-the candidate frame's epoch is predicted by a linear RA/Dec fit over its
-points (RA unwrapped across the 0/360 branch cut, extrapolated over the
-actual elapsed time), and the cost is the angular separation between the
-detection and that prediction.  A single-point tracklet has no rate estimate
-yet, so its cost falls back to the plain distance from its only point.
+the candidate frame's epoch is predicted by a constant-rate great-circle fit
+over its points (extrapolated over the actual elapsed time), and the cost is
+the angular separation between the detection and that prediction.  A
+single-point tracklet has no rate estimate yet, so its cost falls back to the
+plain distance from its only point.
 Either way the cost is gated at `max_sep_arcsec` per elapsed frame (the gate
 scales with the frame-id gap, so an object that skipped a frame is allowed
 the slack it accrued meanwhile); detections outside the gate are
@@ -30,8 +30,9 @@ detections seed new tracklets; tracklets that go unmatched for more than
 `max_gap_frames` frames are closed.
 
 After all frames are consumed, each candidate tracklet is subjected to a
-linear-motion QC: RA(t) and Dec(t) are fit as first-order polynomials and the
-RMS residual must be below `max_rms_arcsec`.  Tracklets with fewer than
+linear-motion QC: constant-rate great-circle motion is fit in a projection
+about the track's mean direction and the RMS residual must be below
+`max_rms_arcsec`.  Tracklets with fewer than
 `min_points` observations are discarded.
 
 I-02 record format (JSON)
@@ -47,6 +48,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -133,7 +135,7 @@ class Tracklet:
     node_id : str
         Node that observed this tracklet.
     rms_arcsec : float
-        RMS residual of the linear RA/Dec fit (arcsec).
+        RMS residual of the constant-rate great-circle fit (arcsec).
     ra_rate_arcsec_s : float
         Fitted RA angular rate (arcsec/s, RA·cos(Dec) convention).
     dec_rate_arcsec_s : float
@@ -191,62 +193,108 @@ def _angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> flo
     return math.hypot(d_ra, d_dec) * 3600.0
 
 
+def _tangent_basis(
+    ra_deg: np.ndarray, dec_deg: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Unit vectors of the points plus (centre, east, north) at their mean direction."""
+    ra, dec = np.radians(ra_deg), np.radians(dec_deg)
+    vec = np.column_stack(
+        [np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)]
+    )
+    centre = vec.mean(axis=0)
+    centre /= np.linalg.norm(centre)
+    ra0 = math.atan2(centre[1], centre[0])
+    east = np.array([-math.sin(ra0), math.cos(ra0), 0.0])
+    return vec, centre, east, np.cross(centre, east)
+
+
+def _project_to_centre(
+    ra_deg: np.ndarray, dec_deg: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Azimuthal-equidistant offsets (east, north) in arcsec about the mean direction.
+
+    A great circle through the centre maps to a straight line traversed at
+    uniform speed, so constant-rate motion stays linear in time at any
+    declination.  RA/Dec coordinates do not have this property: there, a
+    great circle is curved by an amount that grows with arc length and
+    tan(dec).  Also returns the (centre, east, north) basis.
+    """
+    vec, centre, east, north = _tangent_basis(ra_deg, dec_deg)
+    x, y = vec @ east, vec @ north
+    sin_r = np.hypot(x, y)
+    r = np.arctan2(sin_r, vec @ centre)
+    scale = np.divide(r, sin_r, out=np.ones_like(r), where=sin_r > 0.0)
+    to_arcsec = math.degrees(1.0) * 3600.0
+    return x * scale * to_arcsec, y * scale * to_arcsec, centre, east, north
+
+
+def _line_fit(dt: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+    """Least-squares line y = slope * dt + offset; slope 0 if all times are equal."""
+    mean_dt = float(dt.mean())
+    c = dt - mean_dt
+    var = float(c @ c)
+    slope = float(c @ y) / var if var > 0.0 else 0.0
+    return slope, float(y.mean()) - slope * mean_dt
+
+
 def _linear_fit_rms(
     points: list[TrackletPoint],
 ) -> tuple[float, float, float]:
-    """Fit linear RA(t) and Dec(t); return (rms_arcsec, ra_rate, dec_rate).
+    """Fit constant-rate great-circle motion; return (rms_arcsec, ra_rate, dec_rate).
 
-    RA is scaled by cos(mean_dec) so the rate is in projected arcsec/s.
-    Times are offset to the midpoint for numerical stability.
-
-    The RA series is unwrapped (period 360 deg) before fitting so a track
-    crossing the 0/360 branch cut stays continuous; residuals and rates are
-    invariant to the unwrap offset.
+    The fit is linear in time in an azimuthal-equidistant projection about
+    the track's mean direction (see `_project_to_centre`).  The rates are in
+    arcsec/s along east (RA·cos(dec)) and north (Dec) at that centre.
+    Times are offset to the midpoint for numerical stability.  Working from
+    unit vectors makes the fit independent of the RA 0/360 branch cut.
     """
     t = np.array([p.utc_mjd * 86400.0 for p in points])  # seconds
-    ra = np.unwrap(np.array([p.ra_deg for p in points]), period=360.0)
-    dec = np.array([p.dec_deg for p in points])
+    dt = t - float(np.mean(t))
+    x, y, _centre, _east, _north = _project_to_centre(
+        np.array([p.ra_deg for p in points]), np.array([p.dec_deg for p in points])
+    )
+    (vx, x0), (vy, y0) = _line_fit(dt, x), _line_fit(dt, y)
+    rms = float(np.sqrt(np.mean((x - x0 - vx * dt) ** 2 + (y - y0 - vy * dt) ** 2)))
+    return rms, vx, vy
 
-    t0 = float(np.mean(t))
-    dt = t - t0
-    cos_dec = math.cos(math.radians(float(np.mean(dec))))
 
-    # Projected RA residuals in arcsec
-    p_ra = np.polyfit(dt, ra * cos_dec * 3600.0, 1)
-    p_dec = np.polyfit(dt, dec * 3600.0, 1)
+def _track_directions(
+    points: Sequence[TrackletPoint], times_s: np.ndarray
+) -> np.ndarray:
+    """Unit vectors, shape (n, 3), of the fitted track at `times_s` (seconds).
 
-    res_ra = ra * cos_dec * 3600.0 - np.polyval(p_ra, dt)
-    res_dec = dec * 3600.0 - np.polyval(p_dec, dt)
-    rms = float(np.sqrt(np.mean(res_ra**2 + res_dec**2)))
-
-    ra_rate = float(p_ra[0])  # arcsec/s in RA·cos(dec) direction
-    dec_rate = float(p_dec[0])  # arcsec/s in Dec direction
-    return rms, ra_rate, dec_rate
+    Fits constant-rate motion in the projection of `_project_to_centre` over
+    the points and evaluates it at every requested time.  Requires >= 2
+    points (an exact interpolation at 2 points, a least-squares fit beyond).
+    """
+    t = np.asarray([p.utc_mjd * 86400.0 for p in points])  # seconds
+    t0 = float(np.mean(t))  # midpoint offset for numerical stability
+    x, y, centre, east, north = _project_to_centre(
+        np.asarray([p.ra_deg for p in points]), np.asarray([p.dec_deg for p in points])
+    )
+    dt = np.asarray(times_s, dtype=np.float64) - t0
+    to_rad = math.radians(1.0 / 3600.0)
+    (vx, x0), (vy, y0) = _line_fit(t - t0, x), _line_fit(t - t0, y)
+    px, py = (x0 + vx * dt) * to_rad, (y0 + vy * dt) * to_rad
+    r = np.hypot(px, py)
+    sinc = np.sinc(r / math.pi)  # sin(r) / r, 1 at r = 0
+    return (
+        np.cos(r)[:, None] * centre
+        + (sinc * px)[:, None] * east
+        + (sinc * py)[:, None] * north
+    )
 
 
 def _predict_position(
     points: list[TrackletPoint], t_s: float
 ) -> tuple[float, float]:
-    """Predict (ra_deg, dec_deg) at time `t_s` (seconds) by linear motion.
+    """Predict (ra_deg, dec_deg) at time `t_s` (seconds) by great-circle motion.
 
-    Fits RA(t) and Dec(t) as first-order polynomials over the tracklet's
-    points and extrapolates to `t_s`, so the prediction covers the actual
-    elapsed time since the last observation (including skipped frames).
-    RA is unwrapped (period 360 deg) before fitting so a track straddling
-    the 0/360 branch cut stays continuous; the returned RA may therefore
-    lie outside [0, 360) — `_angular_sep_arcsec` wraps the difference, so
-    no renormalisation is needed.  Requires >= 2 points (an exact
-    interpolation at 2 points, a least-squares fit beyond).
+    One epoch of `_track_directions`; the returned RA is in [0, 360).
     """
-    t = np.asarray([p.utc_mjd * 86400.0 for p in points])  # seconds
-    ra = np.unwrap(np.asarray([p.ra_deg for p in points]), period=360.0)
-    dec = np.asarray([p.dec_deg for p in points])
-
-    t0 = float(np.mean(t))  # midpoint offset for numerical stability
-    p_ra = np.polyfit(t - t0, ra, 1)
-    p_dec = np.polyfit(t - t0, dec, 1)
-    dt = t_s - t0
-    return float(np.polyval(p_ra, dt)), float(np.polyval(p_dec, dt))
+    v = _track_directions(points, np.array([t_s]))[0]
+    ra = math.degrees(math.atan2(v[1], v[0])) % 360.0
+    return ra, math.degrees(math.atan2(v[2], math.hypot(v[0], v[1])))
 
 
 # ---------------------------------------------------------------------------
@@ -266,8 +314,8 @@ def link_detections(
 
     The frame-to-frame assignment cost is a motion-model residual: once a
     tracklet has >= 2 points, its position at the candidate frame's epoch is
-    predicted from a linear RA/Dec fit over its points (extrapolated over
-    the actual elapsed time, RA unwrap-safe across 0/360) and the cost is
+    predicted from a constant-rate great-circle fit over its points
+    (extrapolated over the actual elapsed time) and the cost is
     the angular separation between detection and prediction.  Single-point
     tracklets have no rate estimate yet and fall back to the distance from
     their only point.  Both costs are gated by `max_sep_arcsec` per elapsed
@@ -357,7 +405,7 @@ def link_detections(
 
         # Build cost matrix: active tracklets × current detections.
         # Cost is the motion-model residual: a tracklet with >= 2 points
-        # predicts its position at this frame's epoch from a linear RA/Dec
+        # predicts its position at this frame's epoch from a great-circle
         # fit over its points (actual elapsed time, so skipped frames are
         # extrapolated over), and the cost is the separation between the
         # detection and that prediction.  A single-point tracklet has no
